@@ -38,7 +38,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Phase 0: logs only. No package filter on purpose (see guide section 8). -->
+        <!-- Phase 1: restricted to com.android.phone in @xml/ussd_accessibility_service. -->
         <service
             android:name=".ussd.UssdAccessibilityService"
             android:exported="true"
@@ -58,7 +58,7 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Owner-started 15 second countdown that dials a USSD code on a chosen SIM so the owner can test with the screen off." />
+                android:value="Owner-started 15 second delayed USSD driver test on a chosen SIM so the owner can test USSD navigation with the screen locked." />
         </service>
 
         <provider

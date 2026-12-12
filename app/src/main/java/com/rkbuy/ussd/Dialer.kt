@@ -33,7 +33,7 @@ enum class DialMethod(val displayName: String) {
 
 object Dialer {
 
-    /** Phase 0 safety: these are the only USSD codes the app may ever dial. */
+    /** Phase 0/1 safety: these are the only USSD codes the app may ever dial. */
     private val ALLOWED_CODES = setOf("*700#", "*170#")
 
     fun hasCallPermission(context: Context) =
@@ -99,6 +99,8 @@ object Dialer {
             return false
         }
         val uri = Uri.parse("tel:" + Uri.encode(code))
+        UssdBus.clearLatest()
+        UssdAccessibilityService.resetDedup()
         AppLog.log("DIAL ${network.displayName} $code via ${method.displayName} on account id=${sim.id} ($reason)")
         return try {
             when (method) {

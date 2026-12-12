@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -22,7 +23,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.rkbuy.data.Network
 import com.rkbuy.data.SettingsStore
 import com.rkbuy.data.SimRef
@@ -30,6 +33,8 @@ import com.rkbuy.log.AppLog
 import com.rkbuy.ussd.DelayedDialService
 import com.rkbuy.ussd.DialMethod
 import com.rkbuy.ussd.Dialer
+import com.rkbuy.ussd.Phase1DriverTest
+import com.rkbuy.ussd.Phase1Target
 import com.rkbuy.ussd.UssdAccessibilityService
 import kotlinx.coroutines.launch
 import java.io.File
@@ -44,7 +49,11 @@ class MainActivity : ComponentActivity() {
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-            AppLog.log("Permission result: " + result.entries.joinToString { "${it.key.substringAfterLast('.')}=${if (it.value) "granted" else "denied"}" })
+            AppLog.log(
+                "Permission result: " + result.entries.joinToString {
+                    "${it.key.substringAfterLast('.')}=${if (it.value) "granted" else "denied"}"
+                }
+            )
             refreshTick++
         }
 
@@ -52,30 +61,59 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         settings = SettingsStore(applicationContext)
         if (savedInstanceState == null) {
-            // First launch: ask for notifications (Android 13+), phone state (SIM list) and call permission.
             requestMissingPermissions()
         }
+
+        // Per Section 15: keep screen awake during active foreground tests, but clear it during
+        // screen-off tests and when idle so the screen can turn off normally.
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                Phase1DriverTest.status.collect { status ->
+                    if (status.keepScreenAwake) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
+            }
+        }
+
         setContent {
-            Phase0Screen(
+            Phase1Screen(
                 refreshTick = refreshTick,
                 status = { readStatus() },
                 sims = { Dialer.listSims(this) },
                 mappingFlow = settings.simMapping,
                 accessibilityConnected = UssdAccessibilityService.connected,
+                driverStatusFlow = Phase1DriverTest.status,
                 logEntries = AppLog.entries,
                 delayedMethod = delayedMethod,
-                actions = Phase0Actions(
+                actions = Phase1Actions(
                     requestPermissions = { requestMissingPermissions(force = true) },
                     openAccessibilitySettings = { openSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
                     openAppInfo = {
-                        openSettings(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+                        openSettings(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.fromParts("package", packageName, null),
+                            )
+                        )
                     },
                     openBatterySettings = { openSettings(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) },
                     assign = { network, sim -> assign(network, sim) },
-                    clearAssignment = { network -> lifecycleScope.launch { settings.clear(network); AppLog.log("${network.displayName} SIM mapping cleared") } },
-                    dialNow = { network, sim -> dialNow(network, sim) },
-                    dialDelayed = { network, sim -> dialDelayed(network, sim) },
-                    setDelayedMethod = { delayedMethod = it; AppLog.log("Delayed dial method set to ${it.displayName}") },
+                    clearAssignment = { network ->
+                        lifecycleScope.launch {
+                            settings.clear(network)
+                            AppLog.log("${network.displayName} SIM mapping cleared")
+                        }
+                    },
+                    runPhase1Immediate = { target, sim -> runPhase1Immediate(target, sim) },
+                    runTelecelScreenOff = { sim -> runTelecelScreenOff(sim) },
+                    stopNow = { Phase1DriverTest.stopNow(this) },
+                    setDelayedMethod = {
+                        delayedMethod = it
+                        AppLog.log("Screen-off delayed dial method set to ${it.displayName}")
+                    },
                     copyLog = { copyLog() },
                     shareLog = { shareLog() },
                     clearLog = { AppLog.clear() },
@@ -118,7 +156,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun isAccessibilityServiceEnabled(): Boolean {
-        val enabled = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
+        val enabled = Settings.Secure.getString(
+            contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+        ) ?: return false
         val component = ComponentName(this, UssdAccessibilityService::class.java)
         val full = component.flattenToString()
         val short = component.flattenToShortString()
@@ -128,7 +169,7 @@ class MainActivity : ComponentActivity() {
     private fun openSettings(intent: Intent) {
         try {
             startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             try {
                 startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             } catch (_: Exception) {
@@ -144,33 +185,45 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun ensureCallPermission(): Boolean {
-        if (granted(Manifest.permission.CALL_PHONE)) return true
-        AppLog.log("CALL_PHONE not granted yet - asking")
-        permissionLauncher.launch(arrayOf(Manifest.permission.CALL_PHONE))
-        return false
-    }
-
-    private fun dialNow(network: Network, sim: SimRef) {
-        if (!ensureCallPermission()) return
-        val info = Dialer.findSim(this, sim)
-        if (info == null) {
-            AppLog.log("${network.displayName} SIM not found among current SIMs. Re-map it.")
-            return
+    private fun ensurePrerequisites(network: Network, sim: SimRef): Boolean {
+        if (!granted(Manifest.permission.CALL_PHONE)) {
+            AppLog.log("CALL_PHONE not granted yet - asking")
+            permissionLauncher.launch(arrayOf(Manifest.permission.CALL_PHONE))
+            return false
         }
-        Dialer.dial(this, network, info.handle, DialMethod.ACTION_CALL, "test button, immediate")
-    }
-
-    private fun dialDelayed(network: Network, sim: SimRef) {
-        if (!ensureCallPermission()) return
+        if (!UssdAccessibilityService.connected.value || UssdAccessibilityService.instance == null) {
+            val msg = "Enable 'RK Buy USSD service (Phase 1)' in Accessibility settings first."
+            AppLog.log("PHASE 1 TEST BLOCKED: $msg")
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            return false
+        }
         if (Dialer.findSim(this, sim) == null) {
-            AppLog.log("${network.displayName} SIM not found among current SIMs. Re-map it.")
-            return
+            val msg = "${network.displayName} SIM not found among current SIMs. Re-map it."
+            AppLog.log(msg)
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            return false
         }
+        return true
+    }
+
+    private fun runPhase1Immediate(target: Phase1Target, sim: SimRef) {
+        if (!ensurePrerequisites(target.network, sim)) return
+        Phase1DriverTest.startImmediate(this, target, sim)
+    }
+
+    private fun runTelecelScreenOff(sim: SimRef) {
+        if (!ensurePrerequisites(Network.TELECEL, sim)) return
         try {
-            DelayedDialService.start(this, network, sim, delayedMethod)
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            DelayedDialService.startPhase1ScreenOffTest(
+                context = this,
+                target = Phase1Target.TELECEL_BUY_DATA,
+                sim = sim,
+                method = delayedMethod,
+            )
+            Toast.makeText(this, "15 s countdown started — lock the screen now!", Toast.LENGTH_LONG).show()
         } catch (e: Exception) {
-            AppLog.log("Could not start delayed dial service: ${e.javaClass.simpleName}: ${e.message}")
+            AppLog.log("Could not start delayed Phase 1 service: ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
@@ -178,24 +231,24 @@ class MainActivity : ComponentActivity() {
         val text = AppLog.fullText()
         val clip = if (text.length > 400_000) "(log truncated to last 400k chars)\n" + text.takeLast(400_000) else text
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("RK Buy log", clip))
+        cm.setPrimaryClip(ClipData.newPlainText("RK Buy Phase 1 log", clip))
         Toast.makeText(this, "Log copied", Toast.LENGTH_SHORT).show()
     }
 
     private fun shareLog() {
         try {
             val text = AppLog.fullText()
-            val out = File(AppLog.file.parentFile, "rkbuy-phase0-log.txt")
+            val out = File(AppLog.file.parentFile, "rkbuy-phase1-log.txt")
             out.writeText(text)
             val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", out)
             val send = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "RK Buy Phase 0 log")
-                clipData = ClipData.newRawUri("RK Buy log", uri)
+                putExtra(Intent.EXTRA_SUBJECT, "RK Buy Phase 1 log")
+                clipData = ClipData.newRawUri("RK Buy Phase 1 log", uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            startActivity(Intent.createChooser(send, "Share RK Buy log"))
+            startActivity(Intent.createChooser(send, "Share RK Buy Phase 1 log"))
         } catch (e: Exception) {
             AppLog.log("Share log failed: ${e.javaClass.simpleName}: ${e.message}")
             Toast.makeText(this, "Share failed - use Copy log instead", Toast.LENGTH_LONG).show()

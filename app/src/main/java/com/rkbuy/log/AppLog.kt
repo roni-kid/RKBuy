@@ -83,6 +83,12 @@ object AppLog {
         true
     }
 
+    fun isKeyguardLocked(): Boolean = try {
+        (appContext.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked
+    } catch (e: Exception) {
+        false
+    }
+
     fun log(message: String) {
         val stamp = synchronized(timeFormat) { timeFormat.format(Date()) }
         val entry = "$stamp [${screenState()}] $message"
@@ -139,7 +145,7 @@ object AppLog {
     }
 
     fun deviceHeader(): String =
-        "RK Buy Phase 0 log | ${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) | build ${Build.DISPLAY}"
+        "RK Buy Phase 1 log | ${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) | build ${Build.DISPLAY}"
 
     fun clear() {
         synchronized(lock) { _entries.value = emptyList() }
