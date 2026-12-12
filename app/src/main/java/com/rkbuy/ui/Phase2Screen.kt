@@ -44,8 +44,8 @@ import com.rkbuy.data.SimMapping
 import com.rkbuy.data.SimRef
 import com.rkbuy.ussd.DelayedDialService
 import com.rkbuy.ussd.DialMethod
-import com.rkbuy.ussd.DriverTestStatus
-import com.rkbuy.ussd.Phase1Target
+import com.rkbuy.ussd.FlowTestStatus
+import com.rkbuy.ussd.Phase2Scenario
 import com.rkbuy.ussd.SimInfo
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -59,14 +59,14 @@ data class SetupStatus(
     val batteryUnrestricted: Boolean,
 )
 
-class Phase1Actions(
+class Phase2Actions(
     val requestPermissions: () -> Unit,
     val openAccessibilitySettings: () -> Unit,
     val openAppInfo: () -> Unit,
     val openBatterySettings: () -> Unit,
     val assign: (Network, SimRef) -> Unit,
     val clearAssignment: (Network) -> Unit,
-    val runPhase1Immediate: (Phase1Target, SimRef) -> Unit,
+    val runPhase2Immediate: (Phase2Scenario, SimRef) -> Unit,
     val runTelecelScreenOff: (SimRef) -> Unit,
     val stopNow: () -> Unit,
     val setDelayedMethod: (DialMethod) -> Unit,
@@ -80,19 +80,19 @@ private val Bad = Color(0xFFC62828)
 private val ActiveBannerBg = Color(0xFFFFF3E0)
 
 @Composable
-fun Phase1Screen(
+fun Phase2Screen(
     refreshTick: Int,
     status: () -> SetupStatus,
     sims: () -> List<SimInfo>,
     mappingFlow: Flow<SimMapping>,
     accessibilityConnected: StateFlow<Boolean>,
-    driverStatusFlow: StateFlow<DriverTestStatus>,
+    flowStatusFlow: StateFlow<FlowTestStatus>,
     logEntries: StateFlow<List<String>>,
     delayedMethod: DialMethod,
-    actions: Phase1Actions,
+    actions: Phase2Actions,
 ) {
     val connected by accessibilityConnected.collectAsState()
-    val driverStatus by driverStatusFlow.collectAsState()
+    val flowStatus by flowStatusFlow.collectAsState()
     val mapping by mappingFlow.collectAsState(initial = SimMapping(null, null))
     val entries by logEntries.collectAsState()
     val currentStatus = remember(refreshTick, connected) { status() }
@@ -109,36 +109,43 @@ fun Phase1Screen(
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 Text(
-                    "RK Buy - Phase 1 USSD Driver Test",
+                    "RK Buy - Phase 2 Parser & Matcher Test",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    "Restricted strictly to com.android.phone. Dials *700# or *170#, selects one top-level " +
-                        "menu option by label, logs Screen 2, then cancels automatically. Never reads editable " +
-                        "fields and never types on a PIN prompt.",
+                    "Uses ScreenParser + Matcher (zero hardcoded option numbers, strict com.android.phone). " +
+                        "Navigates 2 menu steps to capture Screen 3 bundle menus (or drills MENU_CHANGED on a " +
+                        "missing label), then cancels automatically without buying anything.",
                     style = MaterialTheme.typography.bodySmall,
                 )
 
-                if (driverStatus.running || driverStatus.stepText != "Idle") {
-                    ActiveTestBanner(driverStatus, actions)
+                if (flowStatus.running || flowStatus.stepText != "Idle") {
+                    ActiveTestBanner(flowStatus, actions)
                 }
 
                 SetupSection(currentStatus, connected, actions)
-                SimSection(currentStatus.readPhoneState, simList, mapping, driverStatus.running, actions)
-                TelecelPhase1Section(
+                SimSection(currentStatus.readPhoneState, simList, mapping, flowStatus.running, actions)
+                TelecelPhase2Section(
                     ref = mapping.telecel,
                     sims = simList,
                     connected = connected,
-                    running = driverStatus.running,
+                    running = flowStatus.running,
                     delayedMethod = delayedMethod,
                     actions = actions,
                 )
-                MtnPhase1Section(
+                MtnPhase2Section(
                     ref = mapping.mtn,
                     sims = simList,
                     connected = connected,
-                    running = driverStatus.running,
+                    running = flowStatus.running,
+                    actions = actions,
+                )
+                SafetyDrillSection(
+                    telecelRef = mapping.telecel,
+                    sims = simList,
+                    connected = connected,
+                    running = flowStatus.running,
                     actions = actions,
                 )
                 LogSection(entries, actions)
@@ -148,30 +155,30 @@ fun Phase1Screen(
 }
 
 @Composable
-private fun ActiveTestBanner(driverStatus: DriverTestStatus, actions: Phase1Actions) {
+private fun ActiveTestBanner(flowStatus: FlowTestStatus, actions: Phase2Actions) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
-            containerColor = if (driverStatus.running) ActiveBannerBg else MaterialTheme.colorScheme.surfaceVariant
+            containerColor = if (flowStatus.running) ActiveBannerBg else MaterialTheme.colorScheme.surfaceVariant
         ),
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val header = when {
-                driverStatus.running && driverStatus.isScreenOffTest -> "PHASE 1 SCREEN-OFF TEST IN PROGRESS"
-                driverStatus.running -> "PHASE 1 DRIVER TEST IN PROGRESS (screen kept awake)"
-                driverStatus.lastOutcomeOk == true -> "LAST TEST RESULT: PASS"
-                driverStatus.lastOutcomeOk == false -> "LAST TEST RESULT: STOPPED / FAILED"
-                else -> "DRIVER STATUS"
+                flowStatus.running && flowStatus.isScreenOffTest -> "PHASE 2 SCREEN-OFF TEST IN PROGRESS"
+                flowStatus.running -> "PHASE 2 FLOW TEST IN PROGRESS (screen kept awake)"
+                flowStatus.lastOutcomeOk == true -> "LAST TEST RESULT: PASS"
+                flowStatus.lastOutcomeOk == false -> "LAST TEST RESULT: STOPPED / FAILED"
+                else -> "FLOW TEST STATUS"
             }
             val headerColor = when {
-                driverStatus.running -> Color(0xFFE65100)
-                driverStatus.lastOutcomeOk == true -> Good
-                driverStatus.lastOutcomeOk == false -> Bad
+                flowStatus.running -> Color(0xFFE65100)
+                flowStatus.lastOutcomeOk == true -> Good
+                flowStatus.lastOutcomeOk == false -> Bad
                 else -> MaterialTheme.colorScheme.onSurfaceVariant
             }
             Text(header, fontWeight = FontWeight.Bold, color = headerColor)
-            Text(driverStatus.stepText, style = MaterialTheme.typography.bodyMedium)
-            if (driverStatus.running) {
+            Text(flowStatus.stepText, style = MaterialTheme.typography.bodyMedium)
+            if (flowStatus.running) {
                 Button(
                     onClick = actions.stopNow,
                     colors = ButtonDefaults.buttonColors(containerColor = Bad, contentColor = Color.White),
@@ -207,10 +214,10 @@ private fun StatusRow(label: String, ok: Boolean?, okText: String = "yes", badTe
 }
 
 @Composable
-private fun SetupSection(s: SetupStatus, connected: Boolean, actions: Phase1Actions) {
+private fun SetupSection(s: SetupStatus, connected: Boolean, actions: Phase2Actions) {
     SectionCard("1. Setup status") {
         StatusRow("Accessibility service enabled", s.accessibilityEnabled)
-        StatusRow("RK Buy USSD service (Phase 1) running", connected)
+        StatusRow("RK Buy USSD service (Phase 2) running", connected)
         StatusRow("CALL_PHONE (dial codes)", s.callPhone)
         StatusRow("READ_PHONE_STATE (list SIMs)", s.readPhoneState)
         StatusRow("POST_NOTIFICATIONS", s.postNotifications)
@@ -229,7 +236,7 @@ private fun SetupSection(s: SetupStatus, connected: Boolean, actions: Phase1Acti
             Text("Open battery optimization settings")
         }
         Text(
-            "After updating the APK: verify 'RK Buy USSD service (Phase 1) running' says yes. If enabled=yes " +
+            "After updating the APK: verify 'RK Buy USSD service (Phase 2) running' says yes. If enabled=yes " +
                 "but running=NO, open Accessibility settings and toggle the service off and back on once.",
             style = MaterialTheme.typography.bodySmall,
         )
@@ -242,7 +249,7 @@ private fun SimSection(
     sims: List<SimInfo>,
     mapping: SimMapping,
     running: Boolean,
-    actions: Phase1Actions,
+    actions: Phase2Actions,
 ) {
     SectionCard("2. Which SIM is which?") {
         Text(
@@ -302,15 +309,15 @@ private fun SimSection(
 }
 
 @Composable
-private fun TelecelPhase1Section(
+private fun TelecelPhase2Section(
     ref: SimRef?,
     sims: List<SimInfo>,
     connected: Boolean,
     running: Boolean,
     delayedMethod: DialMethod,
-    actions: Phase1Actions,
+    actions: Phase2Actions,
 ) {
-    SectionCard("3. Telecel Phase 1 Driver Test (*700#)") {
+    SectionCard("3. Telecel 2-Step Parser & Matcher Test (*700#)") {
         val sim = sims.firstOrNull { it.ref == ref }
         when {
             ref == null -> Text("Assign the Telecel SIM in section 2 first.", color = Bad)
@@ -321,15 +328,19 @@ private fun TelecelPhase1Section(
             )
         }
         if (!connected) {
-            Text("Enable 'RK Buy USSD service (Phase 1)' in section 1 before running.", color = Bad, style = MaterialTheme.typography.bodySmall)
+            Text(
+                "Enable 'RK Buy USSD service (Phase 2)' in section 1 before running.",
+                color = Bad,
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
         val canStart = ref != null && sim != null && !running
         Button(
-            onClick = { ref?.let { actions.runPhase1Immediate(Phase1Target.TELECEL_BUY_DATA, it) } },
+            onClick = { ref?.let { actions.runPhase2Immediate(Phase2Scenario.TELECEL_NIGHT_KING, it) } },
             enabled = canStart,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text(Phase1Target.TELECEL_BUY_DATA.buttonTitle)
+            Text(Phase2Scenario.TELECEL_NIGHT_KING.buttonTitle)
         }
 
         HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
@@ -359,14 +370,14 @@ private fun TelecelPhase1Section(
 }
 
 @Composable
-private fun MtnPhase1Section(
+private fun MtnPhase2Section(
     ref: SimRef?,
     sims: List<SimInfo>,
     connected: Boolean,
     running: Boolean,
-    actions: Phase1Actions,
+    actions: Phase2Actions,
 ) {
-    SectionCard("4. MTN Phase 1 Driver Test (*170#)") {
+    SectionCard("4. MTN 2-Step Parser & Matcher Test (*170#)") {
         val sim = sims.firstOrNull { it.ref == ref }
         when {
             ref == null -> Text("Assign the MTN SIM in section 2 first.", color = Bad)
@@ -377,26 +388,66 @@ private fun MtnPhase1Section(
             )
         }
         if (!connected) {
-            Text("Enable 'RK Buy USSD service (Phase 1)' in section 1 before running.", color = Bad, style = MaterialTheme.typography.bodySmall)
+            Text(
+                "Enable 'RK Buy USSD service (Phase 2)' in section 1 before running.",
+                color = Bad,
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
         Text(
-            "Zero-cost check: matches 'Airtime&Bundles' by label, logs MTN Screen 2 text, then cancels.",
+            "Matches 'Airtime&Bundles' -> 'Internet Bundles' (excluding Airtime, Fixed Broadband, " +
+                "Schedule Airtime), logs MTN Screen 3 bundle menu, then cancels.",
             style = MaterialTheme.typography.bodySmall,
         )
         val canStart = ref != null && sim != null && !running
         Button(
-            onClick = { ref?.let { actions.runPhase1Immediate(Phase1Target.MTN_AIRTIME_BUNDLES, it) } },
+            onClick = { ref?.let { actions.runPhase2Immediate(Phase2Scenario.MTN_INTERNET_BUNDLES, it) } },
             enabled = canStart,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text(Phase1Target.MTN_AIRTIME_BUNDLES.buttonTitle)
+            Text(Phase2Scenario.MTN_INTERNET_BUNDLES.buttonTitle)
         }
     }
 }
 
 @Composable
-private fun LogSection(entries: List<String>, actions: Phase1Actions) {
-    SectionCard("5. Live log (${entries.size} entries)") {
+private fun SafetyDrillSection(
+    telecelRef: SimRef?,
+    sims: List<SimInfo>,
+    connected: Boolean,
+    running: Boolean,
+    actions: Phase2Actions,
+) {
+    SectionCard("5. MENU_CHANGED Safety Drill (*700#)") {
+        val sim = sims.firstOrNull { it.ref == telecelRef }
+        Text(
+            "Dials *700# on Telecel SIM, looks for 'NonExistentBundleXYZ' via Matcher, verifies " +
+                "MatchResult.MenuChanged(NO_MATCH) is returned with the raw screen text, and immediately cancels.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        if (telecelRef == null || sim == null) {
+            Text("Assign the Telecel SIM in section 2 first.", color = Bad, style = MaterialTheme.typography.bodySmall)
+        } else if (!connected) {
+            Text(
+                "Enable 'RK Buy USSD service (Phase 2)' in section 1 before running.",
+                color = Bad,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        val canStart = telecelRef != null && sim != null && !running
+        OutlinedButton(
+            onClick = { telecelRef?.let { actions.runPhase2Immediate(Phase2Scenario.SAFETY_DRILL_MISSING_LABEL, it) } },
+            enabled = canStart,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(Phase2Scenario.SAFETY_DRILL_MISSING_LABEL.buttonTitle)
+        }
+    }
+}
+
+@Composable
+private fun LogSection(entries: List<String>, actions: Phase2Actions) {
+    SectionCard("6. Live log (${entries.size} entries)") {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = actions.copyLog) { Text("Copy log") }
             Button(onClick = actions.shareLog) { Text("Share log") }

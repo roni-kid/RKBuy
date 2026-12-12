@@ -20,21 +20,21 @@ import com.rkbuy.log.AppLog
 import com.rkbuy.ui.MainActivity
 
 /**
- * Hosts the optional 15 s delayed screen-off Phase 1 driver test inside a short `specialUse`
+ * Hosts the optional 15 s delayed screen-off Phase 2 flow test inside a short `specialUse`
  * foreground service with a partial wake lock (no FLAG_KEEP_SCREEN_ON) so the owner can lock
- * the screen first and test whether dialing, reading, replying, and dismissing work while locked.
+ * the screen first and test whether 2-step USSD navigation works while locked.
  */
 class DelayedDialService : Service() {
 
     companion object {
         const val DELAY_SECONDS = 15
-        private const val MAX_WAKELOCK_MS = 90_000L
-        private const val CHANNEL_ID = "phase1_driver_test"
-        private const val NOTIFICATION_ID = 701
+        private const val MAX_WAKELOCK_MS = 110_000L
+        private const val CHANNEL_ID = "phase2_flow_test"
+        private const val NOTIFICATION_ID = 702
 
-        private const val ACTION_START = "com.rkbuy.action.DELAYED_PHASE1_TEST"
-        private const val ACTION_CANCEL = "com.rkbuy.action.CANCEL_DELAYED_PHASE1_TEST"
-        private const val EXTRA_TARGET = "target"
+        private const val ACTION_START = "com.rkbuy.action.DELAYED_PHASE2_TEST"
+        private const val ACTION_CANCEL = "com.rkbuy.action.CANCEL_DELAYED_PHASE2_TEST"
+        private const val EXTRA_SCENARIO = "scenario"
         private const val EXTRA_SIM_ID = "sim_id"
         private const val EXTRA_SIM_COMPONENT = "sim_component"
         private const val EXTRA_METHOD = "method"
@@ -42,15 +42,15 @@ class DelayedDialService : Service() {
         @Volatile
         private var serviceRunning = false
 
-        fun startPhase1ScreenOffTest(
+        fun startPhase2ScreenOffTest(
             context: Context,
-            target: Phase1Target,
+            scenario: Phase2Scenario,
             sim: SimRef,
             method: DialMethod,
         ) {
             val intent = Intent(context, DelayedDialService::class.java).apply {
                 action = ACTION_START
-                putExtra(EXTRA_TARGET, target.name)
+                putExtra(EXTRA_SCENARIO, scenario.name)
                 putExtra(EXTRA_SIM_ID, sim.id)
                 putExtra(EXTRA_SIM_COMPONENT, sim.component)
                 putExtra(EXTRA_METHOD, method.name)
@@ -69,7 +69,7 @@ class DelayedDialService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var busy = false
-    private var currentNotificationText = "Preparing 15 s delayed screen-off Phase 1 test"
+    private var currentNotificationText = "Preparing 15 s delayed screen-off Phase 2 test"
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -78,7 +78,7 @@ class DelayedDialService : Service() {
         startInForeground(currentNotificationText)
 
         if (intent?.action == ACTION_CANCEL) {
-            Phase1DriverTest.stopNow(this, "Cancelled from notification")
+            Phase2FlowTest.stopNow(this, "Cancelled from notification")
             finish()
             return START_NOT_STICKY
         }
@@ -87,12 +87,12 @@ class DelayedDialService : Service() {
             return START_NOT_STICKY
         }
         if (busy) {
-            AppLog.log("Delayed Phase 1 test ignored: a test is already running")
+            AppLog.log("Delayed Phase 2 test ignored: a test is already running")
             return START_NOT_STICKY
         }
 
-        val target = runCatching {
-            Phase1Target.valueOf(intent.getStringExtra(EXTRA_TARGET)!!)
+        val scenario = runCatching {
+            Phase2Scenario.valueOf(intent.getStringExtra(EXTRA_SCENARIO)!!)
         }.getOrNull()
         val simId = intent.getStringExtra(EXTRA_SIM_ID)
         val simComponent = intent.getStringExtra(EXTRA_SIM_COMPONENT)
@@ -100,8 +100,8 @@ class DelayedDialService : Service() {
             DialMethod.valueOf(intent.getStringExtra(EXTRA_METHOD)!!)
         }.getOrDefault(DialMethod.ACTION_CALL)
 
-        if (target == null || simId == null || simComponent == null) {
-            AppLog.log("Delayed Phase 1 test: missing parameters, nothing started")
+        if (scenario == null || simId == null || simComponent == null) {
+            AppLog.log("Delayed Phase 2 test: missing parameters, nothing started")
             finish()
             return START_NOT_STICKY
         }
@@ -109,9 +109,9 @@ class DelayedDialService : Service() {
         busy = true
         acquireWakeLock()
 
-        val started = Phase1DriverTest.startFromDelayedService(
+        val started = Phase2FlowTest.startFromDelayedService(
             context = this,
-            target = target,
+            scenario = scenario,
             sim = SimRef(simId, simComponent),
             method = method,
             delaySeconds = DELAY_SECONDS,
@@ -127,7 +127,7 @@ class DelayedDialService : Service() {
     private fun acquireWakeLock() {
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RKBuy:phase1DelayedTest").apply {
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RKBuy:phase2DelayedTest").apply {
                 acquire(MAX_WAKELOCK_MS)
             }
         } catch (e: Exception) {
@@ -138,7 +138,7 @@ class DelayedDialService : Service() {
     private fun finish() {
         busy = false
         serviceRunning = false
-        currentNotificationText = "Preparing 15 s delayed screen-off Phase 1 test"
+        currentNotificationText = "Preparing 15 s delayed screen-off Phase 2 test"
         try { wakeLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) {}
         wakeLock = null
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -183,7 +183,7 @@ class DelayedDialService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_rkbuy)
-            .setContentTitle("RK Buy Phase 1 screen-off test")
+            .setContentTitle("RK Buy Phase 2 screen-off test")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setOngoing(true)
@@ -194,13 +194,11 @@ class DelayedDialService : Service() {
     }
 
     private fun ensureChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
-                nm.createNotificationChannel(
-                    NotificationChannel(CHANNEL_ID, "Phase 1 driver tests", NotificationManager.IMPORTANCE_LOW)
-                )
-            }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "Phase 2 flow tests", NotificationManager.IMPORTANCE_LOW)
+            )
         }
     }
 }

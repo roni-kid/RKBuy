@@ -99,7 +99,7 @@ class UssdAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         _connected.value = true
-        AppLog.log("Accessibility service CONNECTED (Phase 1 driver, restricted to $TARGET_USSD_PACKAGE)")
+        AppLog.log("Accessibility service CONNECTED (Phase 2 driver, restricted to $TARGET_USSD_PACKAGE)")
         try {
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)

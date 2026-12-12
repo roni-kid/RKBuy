@@ -33,8 +33,8 @@ import com.rkbuy.log.AppLog
 import com.rkbuy.ussd.DelayedDialService
 import com.rkbuy.ussd.DialMethod
 import com.rkbuy.ussd.Dialer
-import com.rkbuy.ussd.Phase1DriverTest
-import com.rkbuy.ussd.Phase1Target
+import com.rkbuy.ussd.Phase2FlowTest
+import com.rkbuy.ussd.Phase2Scenario
 import com.rkbuy.ussd.UssdAccessibilityService
 import kotlinx.coroutines.launch
 import java.io.File
@@ -64,11 +64,11 @@ class MainActivity : ComponentActivity() {
             requestMissingPermissions()
         }
 
-        // Per Section 15: keep screen awake during active foreground tests, but clear it during
+        // Per Section 15: keep screen awake during active foreground tests, clear during
         // screen-off tests and when idle so the screen can turn off normally.
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                Phase1DriverTest.status.collect { status ->
+                Phase2FlowTest.status.collect { status ->
                     if (status.keepScreenAwake) {
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     } else {
@@ -79,16 +79,16 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            Phase1Screen(
+            Phase2Screen(
                 refreshTick = refreshTick,
                 status = { readStatus() },
                 sims = { Dialer.listSims(this) },
                 mappingFlow = settings.simMapping,
                 accessibilityConnected = UssdAccessibilityService.connected,
-                driverStatusFlow = Phase1DriverTest.status,
+                flowStatusFlow = Phase2FlowTest.status,
                 logEntries = AppLog.entries,
                 delayedMethod = delayedMethod,
-                actions = Phase1Actions(
+                actions = Phase2Actions(
                     requestPermissions = { requestMissingPermissions(force = true) },
                     openAccessibilitySettings = { openSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
                     openAppInfo = {
@@ -107,9 +107,9 @@ class MainActivity : ComponentActivity() {
                             AppLog.log("${network.displayName} SIM mapping cleared")
                         }
                     },
-                    runPhase1Immediate = { target, sim -> runPhase1Immediate(target, sim) },
+                    runPhase2Immediate = { scenario, sim -> runPhase2Immediate(scenario, sim) },
                     runTelecelScreenOff = { sim -> runTelecelScreenOff(sim) },
-                    stopNow = { Phase1DriverTest.stopNow(this) },
+                    stopNow = { Phase2FlowTest.stopNow(this) },
                     setDelayedMethod = {
                         delayedMethod = it
                         AppLog.log("Screen-off delayed dial method set to ${it.displayName}")
@@ -192,8 +192,8 @@ class MainActivity : ComponentActivity() {
             return false
         }
         if (!UssdAccessibilityService.connected.value || UssdAccessibilityService.instance == null) {
-            val msg = "Enable 'RK Buy USSD service (Phase 1)' in Accessibility settings first."
-            AppLog.log("PHASE 1 TEST BLOCKED: $msg")
+            val msg = "Enable 'RK Buy USSD service (Phase 2)' in Accessibility settings first."
+            AppLog.log("PHASE 2 TEST BLOCKED: $msg")
             Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             return false
         }
@@ -206,24 +206,24 @@ class MainActivity : ComponentActivity() {
         return true
     }
 
-    private fun runPhase1Immediate(target: Phase1Target, sim: SimRef) {
-        if (!ensurePrerequisites(target.network, sim)) return
-        Phase1DriverTest.startImmediate(this, target, sim)
+    private fun runPhase2Immediate(scenario: Phase2Scenario, sim: SimRef) {
+        if (!ensurePrerequisites(scenario.network, sim)) return
+        Phase2FlowTest.startImmediate(this, scenario, sim)
     }
 
     private fun runTelecelScreenOff(sim: SimRef) {
         if (!ensurePrerequisites(Network.TELECEL, sim)) return
         try {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            DelayedDialService.startPhase1ScreenOffTest(
+            DelayedDialService.startPhase2ScreenOffTest(
                 context = this,
-                target = Phase1Target.TELECEL_BUY_DATA,
+                scenario = Phase2Scenario.TELECEL_NIGHT_KING,
                 sim = sim,
                 method = delayedMethod,
             )
             Toast.makeText(this, "15 s countdown started — lock the screen now!", Toast.LENGTH_LONG).show()
         } catch (e: Exception) {
-            AppLog.log("Could not start delayed Phase 1 service: ${e.javaClass.simpleName}: ${e.message}")
+            AppLog.log("Could not start delayed Phase 2 service: ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
@@ -231,24 +231,24 @@ class MainActivity : ComponentActivity() {
         val text = AppLog.fullText()
         val clip = if (text.length > 400_000) "(log truncated to last 400k chars)\n" + text.takeLast(400_000) else text
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("RK Buy Phase 1 log", clip))
+        cm.setPrimaryClip(ClipData.newPlainText("RK Buy Phase 2 log", clip))
         Toast.makeText(this, "Log copied", Toast.LENGTH_SHORT).show()
     }
 
     private fun shareLog() {
         try {
             val text = AppLog.fullText()
-            val out = File(AppLog.file.parentFile, "rkbuy-phase1-log.txt")
+            val out = File(AppLog.file.parentFile, "rkbuy-phase2-log.txt")
             out.writeText(text)
             val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", out)
             val send = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "RK Buy Phase 1 log")
-                clipData = ClipData.newRawUri("RK Buy Phase 1 log", uri)
+                putExtra(Intent.EXTRA_SUBJECT, "RK Buy Phase 2 log")
+                clipData = ClipData.newRawUri("RK Buy Phase 2 log", uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            startActivity(Intent.createChooser(send, "Share RK Buy Phase 1 log"))
+            startActivity(Intent.createChooser(send, "Share RK Buy Phase 2 log"))
         } catch (e: Exception) {
             AppLog.log("Share log failed: ${e.javaClass.simpleName}: ${e.message}")
             Toast.makeText(this, "Share failed - use Copy log instead", Toast.LENGTH_LONG).show()

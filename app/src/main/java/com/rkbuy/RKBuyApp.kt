@@ -7,7 +7,7 @@ class RKBuyApp : Application() {
     override fun onCreate() {
         super.onCreate()
         AppLog.init(this)
-        AppLog.log("App process started (RK Buy Phase 1, version ${BuildConfigInfo.versionName(this)})")
+        AppLog.log("App process started (RK Buy Phase 2, version ${BuildConfigInfo.versionName(this)})")
     }
 }
 

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">RK Buy</string>
-    <string name="accessibility_service_label">RK Buy USSD service (Phase 1)</string>
-    <string name="accessibility_service_description">RK Buy USSD service (Phase 1). Reads USSD dialogs from com.android.phone, enters menu option numbers during owner-started tests, and cancels USSD dialogs. It never reads input field contents and never types or logs a PIN.</string>
+    <string name="accessibility_service_label">RK Buy USSD service (Phase 2)</string>
+    <string name="accessibility_service_description">RK Buy USSD service (Phase 2). Reads USSD dialogs from com.android.phone, enters menu option numbers matched by label during owner-started tests, and cancels USSD dialogs. It never reads input field contents and never types or logs a PIN.</string>
 </resources>
