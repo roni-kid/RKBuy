@@ -11,8 +11,8 @@ android {
         applicationId = "com.rkbuy"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.2.0-phase2"
+        versionCode = 4
+        versionName = "0.3.0-phase3"
     }
 
     buildTypes {

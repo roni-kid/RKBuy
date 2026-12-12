@@ -13,8 +13,8 @@ import android.telecom.TelecomManager
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
-import com.rkbuy.data.Network
 import com.rkbuy.data.SimRef
+import com.rkbuy.flow.Catalog
 import com.rkbuy.log.AppLog
 
 /** One call-capable phone account (normally one per SIM). Labels are shown as info only. */
@@ -33,9 +33,6 @@ enum class DialMethod(val displayName: String) {
 
 object Dialer {
 
-    /** Phase 0/1 safety: these are the only USSD codes the app may ever dial. */
-    private val ALLOWED_CODES = setOf("*700#", "*170#")
-
     fun hasCallPermission(context: Context) =
         ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
 
@@ -43,6 +40,10 @@ object Dialer {
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
 
     fun refOf(handle: PhoneAccountHandle) = SimRef(handle.id, handle.componentName.flattenToString())
+
+    /** Validates that [code] is explicitly declared in [catalog] (no arbitrary USSD dialing). */
+    fun isAllowedDialCode(code: String, catalog: Catalog): Boolean =
+        code.isNotBlank() && code in catalog.allowedDialCodes
 
     @SuppressLint("MissingPermission")
     fun listSims(context: Context): List<SimInfo> {
@@ -55,7 +56,7 @@ object Dialer {
             return emptyList()
         }
         return handles.map { h ->
-            val account = try { telecom.getPhoneAccount(h) } catch (e: Exception) { null }
+            val account = try { telecom.getPhoneAccount(h) } catch (_: Exception) { null }
             SimInfo(
                 handle = h,
                 ref = refOf(h),
@@ -76,9 +77,12 @@ object Dialer {
             if (subId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) return "subId=invalid"
             val sm = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as SubscriptionManager
             val info = sm.getActiveSubscriptionInfo(subId)
-            if (info == null) "subId=$subId" else
+            if (info == null) {
+                "subId=$subId"
+            } else {
                 "slot ${info.simSlotIndex + 1}, subId=$subId, name='${info.displayName}', carrier='${info.carrierName}'"
-        } catch (e: Exception) {
+            }
+        } catch (_: Exception) {
             ""
         }
     }
@@ -87,21 +91,30 @@ object Dialer {
         ref?.let { r -> listSims(context).firstOrNull { it.ref == r } }
 
     /**
-     * Dials the network's Phase 0 test code (*700# for Telecel, *170# for MTN) on the given SIM.
-     * Returns true if the dial request was handed to Android without an exception.
+     * Dials [code] on [sim], validating strictly against the dial codes loaded from [catalog].
+     * Returns true if the dial request was handed to Android without error.
      */
     @SuppressLint("MissingPermission")
-    fun dial(context: Context, network: Network, sim: PhoneAccountHandle, method: DialMethod, reason: String): Boolean {
-        val code = network.testCode
-        check(code in ALLOWED_CODES) { "Code not allowed in Phase 0" }
+    fun dial(
+        context: Context,
+        code: String,
+        sim: PhoneAccountHandle,
+        method: DialMethod = DialMethod.ACTION_CALL,
+        reason: String,
+        catalog: Catalog = Catalog.loadFromAssets(context),
+    ): Boolean {
+        if (!isAllowedDialCode(code, catalog)) {
+            AppLog.log("DIAL BLOCKED '$code': USSD code is not present in catalog.json")
+            return false
+        }
         if (!hasCallPermission(context)) {
-            AppLog.log("DIAL BLOCKED ${network.displayName} $code: CALL_PHONE permission not granted")
+            AppLog.log("DIAL BLOCKED $code: CALL_PHONE permission not granted")
             return false
         }
         val uri = Uri.parse("tel:" + Uri.encode(code))
         UssdBus.clearLatest()
         UssdAccessibilityService.resetDedup()
-        AppLog.log("DIAL ${network.displayName} $code via ${method.displayName} on account id=${sim.id} ($reason)")
+        AppLog.log("DIAL $code via ${method.displayName} on account id=${sim.id} ($reason)")
         return try {
             when (method) {
                 DialMethod.ACTION_CALL -> {
@@ -120,7 +133,7 @@ object Dialer {
             AppLog.log("DIAL handed to Android OK (${method.displayName}). Waiting for USSD dialog events...")
             true
         } catch (e: Exception) {
-            AppLog.log("DIAL FAILED ${network.displayName} $code via ${method.displayName}: ${e.javaClass.simpleName}: ${e.message}")
+            AppLog.log("DIAL FAILED $code via ${method.displayName}: ${e.javaClass.simpleName}: ${e.message}")
             false
         }
     }

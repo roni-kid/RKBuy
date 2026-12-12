@@ -1,0 +1,61 @@
+{
+  "telecel": {
+    "flows": [
+      {
+        "id": "night_king",
+        "title": "Night data",
+        "dial": "*700#",
+        "steps": [{"match": "Buy Data"}, {"match": "Night King"}],
+        "bundles": [
+          {"match": "10.03GB", "price": 3},
+          {"match": "4.02GB", "price": 2}
+        ],
+        "payments": ["airtime", "telecel_cash"]
+      },
+      {
+        "id": "daily_m4m",
+        "title": "Daily data (M4M)",
+        "dial": "*530#",
+        "steps": [],
+        "include": ["GB"],
+        "exclude": ["mins"],
+        "payments": ["airtime", "telecel_cash"]
+      },
+      {
+        "id": "voice_flexi",
+        "title": "Voice only (Flexi)",
+        "dial": "*200#",
+        "steps": [{"match": "Flexi"}],
+        "amountInput": {"min": 0.07, "max": 29.99},
+        "include": ["Mins only"],
+        "exclude": ["MB", "GB"],
+        "payments": ["airtime", "telecel_cash"]
+      }
+    ],
+    "patterns": {
+      "pin": ["enter your pin"],
+      "success": ["successfully bought", "successfully subscribed"],
+      "failure": ["not enough airtime", "request was not successful"]
+    }
+  },
+  "mtn": {
+    "flows": [
+      {
+        "id": "data_momo",
+        "title": "Data bundle",
+        "dial": "*170#",
+        "steps": [
+          {"match": "Airtime&Bundles"},
+          {"match": "Internet Bundles", "exclude": ["Airtime", "Fixed Broadband", "Schedule Airtime"]}
+        ],
+        "bundles": [{"match": "GHS 3", "price": 3}],
+        "payments": ["momo"]
+      }
+    ],
+    "patterns": {
+      "pin": ["enter your pin"],
+      "success": [],
+      "failure": ["do not have enough money", "request was not successful"]
+    }
+  }
+}

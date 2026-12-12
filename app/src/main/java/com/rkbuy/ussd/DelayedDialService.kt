@@ -16,25 +16,28 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.rkbuy.R
 import com.rkbuy.data.SimRef
+import com.rkbuy.flow.Catalog
 import com.rkbuy.log.AppLog
 import com.rkbuy.ui.MainActivity
 
 /**
- * Hosts the optional 15 s delayed screen-off Phase 2 flow test inside a short `specialUse`
- * foreground service with a partial wake lock (no FLAG_KEEP_SCREEN_ON) so the owner can lock
- * the screen first and test whether 2-step USSD navigation works while locked.
+ * Hosts an optional 15 s delayed screen-off Phase 3 catalog dry run inside a short `specialUse`
+ * foreground service with a partial wake lock (without FLAG_KEEP_SCREEN_ON).
  */
 class DelayedDialService : Service() {
 
     companion object {
         const val DELAY_SECONDS = 15
-        private const val MAX_WAKELOCK_MS = 110_000L
-        private const val CHANNEL_ID = "phase2_flow_test"
-        private const val NOTIFICATION_ID = 702
+        private const val MAX_WAKELOCK_MS = 120_000L
+        private const val CHANNEL_ID = "phase3_dry_run"
+        private const val NOTIFICATION_ID = 703
 
-        private const val ACTION_START = "com.rkbuy.action.DELAYED_PHASE2_TEST"
-        private const val ACTION_CANCEL = "com.rkbuy.action.CANCEL_DELAYED_PHASE2_TEST"
-        private const val EXTRA_SCENARIO = "scenario"
+        private const val ACTION_START = "com.rkbuy.action.DELAYED_PHASE3_DRY_RUN"
+        private const val ACTION_CANCEL = "com.rkbuy.action.CANCEL_DELAYED_PHASE3_DRY_RUN"
+        private const val EXTRA_NETWORK_ID = "network_id"
+        private const val EXTRA_FLOW_ID = "flow_id"
+        private const val EXTRA_BUNDLE_INDEX = "bundle_index"
+        private const val EXTRA_AMOUNT = "amount"
         private const val EXTRA_SIM_ID = "sim_id"
         private const val EXTRA_SIM_COMPONENT = "sim_component"
         private const val EXTRA_METHOD = "method"
@@ -42,15 +45,21 @@ class DelayedDialService : Service() {
         @Volatile
         private var serviceRunning = false
 
-        fun startPhase2ScreenOffTest(
+        fun startDelayedDryRun(
             context: Context,
-            scenario: Phase2Scenario,
+            networkId: String,
+            flowId: String,
+            bundleIndex: Int,
+            amountInput: String?,
             sim: SimRef,
             method: DialMethod,
         ) {
             val intent = Intent(context, DelayedDialService::class.java).apply {
                 action = ACTION_START
-                putExtra(EXTRA_SCENARIO, scenario.name)
+                putExtra(EXTRA_NETWORK_ID, networkId)
+                putExtra(EXTRA_FLOW_ID, flowId)
+                putExtra(EXTRA_BUNDLE_INDEX, bundleIndex)
+                if (amountInput != null) putExtra(EXTRA_AMOUNT, amountInput)
                 putExtra(EXTRA_SIM_ID, sim.id)
                 putExtra(EXTRA_SIM_COMPONENT, sim.component)
                 putExtra(EXTRA_METHOD, method.name)
@@ -69,7 +78,7 @@ class DelayedDialService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var busy = false
-    private var currentNotificationText = "Preparing 15 s delayed screen-off Phase 2 test"
+    private var currentNotificationText = "Preparing 15 s delayed dry run"
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -78,7 +87,7 @@ class DelayedDialService : Service() {
         startInForeground(currentNotificationText)
 
         if (intent?.action == ACTION_CANCEL) {
-            Phase2FlowTest.stopNow(this, "Cancelled from notification")
+            DryRunController.stopNow(this, "Cancelled from notification")
             finish()
             return START_NOT_STICKY
         }
@@ -87,32 +96,46 @@ class DelayedDialService : Service() {
             return START_NOT_STICKY
         }
         if (busy) {
-            AppLog.log("Delayed Phase 2 test ignored: a test is already running")
+            AppLog.log("Delayed dry run ignored: a dry run is already active")
             return START_NOT_STICKY
         }
 
-        val scenario = runCatching {
-            Phase2Scenario.valueOf(intent.getStringExtra(EXTRA_SCENARIO)!!)
-        }.getOrNull()
+        val networkId = intent.getStringExtra(EXTRA_NETWORK_ID)
+        val flowId = intent.getStringExtra(EXTRA_FLOW_ID)
+        val bundleIndex = intent.getIntExtra(EXTRA_BUNDLE_INDEX, -1)
+        val amount = intent.getStringExtra(EXTRA_AMOUNT)
         val simId = intent.getStringExtra(EXTRA_SIM_ID)
         val simComponent = intent.getStringExtra(EXTRA_SIM_COMPONENT)
         val method = runCatching {
             DialMethod.valueOf(intent.getStringExtra(EXTRA_METHOD)!!)
         }.getOrDefault(DialMethod.ACTION_CALL)
 
-        if (scenario == null || simId == null || simComponent == null) {
-            AppLog.log("Delayed Phase 2 test: missing parameters, nothing started")
+        val catalog = runCatching { Catalog.loadFromAssets(this) }.getOrNull()
+        val found = if (catalog != null && networkId != null && flowId != null) {
+            catalog.findFlow(networkId, flowId)
+        } else {
+            null
+        }
+
+        if (catalog == null || found == null || simId == null || simComponent == null) {
+            AppLog.log("Delayed dry run: invalid catalog flow or SIM parameters, nothing started")
             finish()
             return START_NOT_STICKY
         }
 
+        val (network, flow) = found
+        val selectedBundle = flow.bundles.getOrNull(bundleIndex)
         busy = true
         acquireWakeLock()
 
-        val started = Phase2FlowTest.startFromDelayedService(
+        val started = DryRunController.startFromDelayedService(
             context = this,
-            scenario = scenario,
+            catalog = catalog,
+            network = network,
+            flow = flow,
             sim = SimRef(simId, simComponent),
+            selectedBundle = selectedBundle,
+            amountInput = amount,
             method = method,
             delaySeconds = DELAY_SECONDS,
             onNotificationUpdate = { text -> updateNotification(text) },
@@ -127,7 +150,7 @@ class DelayedDialService : Service() {
     private fun acquireWakeLock() {
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RKBuy:phase2DelayedTest").apply {
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RKBuy:phase3DelayedDryRun").apply {
                 acquire(MAX_WAKELOCK_MS)
             }
         } catch (e: Exception) {
@@ -138,7 +161,7 @@ class DelayedDialService : Service() {
     private fun finish() {
         busy = false
         serviceRunning = false
-        currentNotificationText = "Preparing 15 s delayed screen-off Phase 2 test"
+        currentNotificationText = "Preparing 15 s delayed dry run"
         try { wakeLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) {}
         wakeLock = null
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -183,7 +206,7 @@ class DelayedDialService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_rkbuy)
-            .setContentTitle("RK Buy Phase 2 screen-off test")
+            .setContentTitle("RK Buy Dry Run · No payment will be made")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setOngoing(true)
@@ -197,7 +220,7 @@ class DelayedDialService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (nm.getNotificationChannel(CHANNEL_ID) == null) {
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "Phase 2 flow tests", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel(CHANNEL_ID, "Dry run tests", NotificationManager.IMPORTANCE_LOW)
             )
         }
     }
