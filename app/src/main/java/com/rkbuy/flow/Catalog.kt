@@ -65,6 +65,7 @@ data class NetworkCatalog(
     val id: String,
     val flows: List<FlowDefinition>,
     val patterns: PatternSet,
+    val paymentLabels: Map<String, String> = emptyMap(),
 ) {
     /** Generic display formatting from catalog key (no hardcoded carrier names). */
     val displayName: String
@@ -132,10 +133,12 @@ data class Catalog(
                     success = patternsObj.requireStringList("success", "$networkId.patterns"),
                     failure = patternsObj.requireStringList("failure", "$networkId.patterns"),
                 )
+                val paymentLabels = netObj.optStringMap("paymentLabels", "network '$networkId'")
                 networks[networkId] = NetworkCatalog(
                     id = networkId,
                     flows = flows,
                     patterns = patterns,
+                    paymentLabels = paymentLabels,
                 )
             }
             return Catalog(networks = networks)
@@ -223,6 +226,17 @@ private sealed interface JVal {
 
         fun optStringList(key: String, ctx: String): List<String> =
             optArr(key, ctx)?.toStringList("$ctx.$key").orEmpty()
+
+        fun optStringMap(key: String, ctx: String): Map<String, String> {
+            val obj = optObj(key, ctx) ?: return emptyMap()
+            val result = LinkedHashMap<String, String>()
+            for ((k, v) in obj.entries) {
+                val str = (v as? JStr)?.value
+                    ?: throw IllegalArgumentException("Expected string value for '$k' in $ctx.$key")
+                result[k] = str
+            }
+            return result
+        }
     }
 
     data class JArr(val items: List<JVal>) : JVal {

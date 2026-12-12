@@ -3,7 +3,9 @@ package com.rkbuy.data
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -15,16 +17,48 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 data class SimRef(val id: String, val component: String)
 
 /**
- * Settings persisted in DataStore.
- *
- * Network IDs come dynamically from `catalog.json` (e.g. `"${networkId}_account_id"`), preserving
- * existing saved SIM mappings with zero hardcoded network names or USSD codes in code.
- * The mapping is always chosen by the owner; it is never guessed from carrier names.
+ * Settings persisted in DataStore:
+ * - Dynamic SIM assignments keyed by catalog `networkId` (never guessed from carrier names).
+ * - [dryRunEnabled]: defaults to `true` so a fresh install is safe by default.
+ * - [maxRepeatCap]: hard repeat cap per Section 10, defaults to [DEFAULT_MAX_REPEAT_CAP] (`5`),
+ *   clamped to [MIN_REPEAT_CAP]..[MAX_REPEAT_CAP_LIMIT] (`1..20`).
  */
 class SettingsStore(private val context: Context) {
 
+    companion object {
+        const val DEFAULT_DRY_RUN_ENABLED = true
+        const val DEFAULT_MAX_REPEAT_CAP = 5
+        const val MIN_REPEAT_CAP = 1
+        const val MAX_REPEAT_CAP_LIMIT = 20
+
+        private val KEY_DRY_RUN_ENABLED = booleanPreferencesKey("dry_run_enabled")
+        private val KEY_MAX_REPEAT_CAP = intPreferencesKey("max_repeat_cap")
+    }
+
     private fun idKey(networkId: String) = stringPreferencesKey("${networkId}_account_id")
     private fun componentKey(networkId: String) = stringPreferencesKey("${networkId}_account_component")
+
+    val dryRunEnabled: Flow<Boolean> = context.dataStore.data.map { prefs ->
+        prefs[KEY_DRY_RUN_ENABLED] ?: DEFAULT_DRY_RUN_ENABLED
+    }
+
+    val maxRepeatCap: Flow<Int> = context.dataStore.data.map { prefs ->
+        (prefs[KEY_MAX_REPEAT_CAP] ?: DEFAULT_MAX_REPEAT_CAP)
+            .coerceIn(MIN_REPEAT_CAP, MAX_REPEAT_CAP_LIMIT)
+    }
+
+    suspend fun setDryRunEnabled(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[KEY_DRY_RUN_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setMaxRepeatCap(cap: Int) {
+        val clamped = cap.coerceIn(MIN_REPEAT_CAP, MAX_REPEAT_CAP_LIMIT)
+        context.dataStore.edit { prefs ->
+            prefs[KEY_MAX_REPEAT_CAP] = clamped
+        }
+    }
 
     /** Observes SIM assignments for the given catalog [networkIds]. */
     fun simMapping(networkIds: Collection<String>): Flow<Map<String, SimRef>> =

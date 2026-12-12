@@ -53,12 +53,12 @@
         </service>
 
         <service
-            android:name=".ussd.DelayedDialService"
+            android:name=".engine.RunService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Owner-started 15 second delayed USSD driver test on a chosen SIM so the owner can test USSD navigation with the screen locked." />
+                android:value="Hosts owner-confirmed USSD bundle purchase loops and dry runs in the foreground so multi-step carrier USSD sessions complete reliably." />
         </service>
 
         <provider

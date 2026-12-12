@@ -86,6 +86,13 @@ class CatalogTest {
         assertEquals(listOf("MB", "GB"), voiceFlexi.exclude)
         assertEquals(listOf("airtime", "telecel_cash"), voiceFlexi.payments)
 
+        assertEquals(
+            mapOf(
+                "airtime" to "Pay with Airtime",
+                "telecel_cash" to "Pay with Telecel Cash",
+            ),
+            telecel.paymentLabels,
+        )
         assertEquals(listOf("enter your pin"), telecel.patterns.pin)
         assertEquals(
             listOf("successfully bought", "successfully subscribed"),
@@ -117,6 +124,7 @@ class CatalogTest {
                     match = "Internet Bundles",
                     exclude = listOf("Airtime", "Fixed Broadband", "Schedule Airtime"),
                 ),
+                MenuStep("Data Bundle"),
             ),
             dataMomo.steps,
         )

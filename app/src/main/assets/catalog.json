@@ -32,6 +32,10 @@
         "payments": ["airtime", "telecel_cash"]
       }
     ],
+    "paymentLabels": {
+      "airtime": "Pay with Airtime",
+      "telecel_cash": "Pay with Telecel Cash"
+    },
     "patterns": {
       "pin": ["enter your pin"],
       "success": ["successfully bought", "successfully subscribed"],
@@ -46,7 +50,8 @@
         "dial": "*170#",
         "steps": [
           {"match": "Airtime&Bundles"},
-          {"match": "Internet Bundles", "exclude": ["Airtime", "Fixed Broadband", "Schedule Airtime"]}
+          {"match": "Internet Bundles", "exclude": ["Airtime", "Fixed Broadband", "Schedule Airtime"]},
+          {"match": "Data Bundle"}
         ],
         "bundles": [{"match": "GHS 3", "price": 3}],
         "payments": ["momo"]
