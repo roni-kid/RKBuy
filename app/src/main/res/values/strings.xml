@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RK Buy</string>
+    <string name="accessibility_service_label">RK Buy USSD reader (Phase 0 test)</string>
+    <string name="accessibility_service_description">Phase 0 test only. Logs the text shown in on-screen windows (such as the USSD dialog) and the app package that shows it, so RK Buy can learn how this phone displays USSD menus. It never clicks, never types and never reads the contents of input fields (so it never sees a PIN).</string>
+</resources>
