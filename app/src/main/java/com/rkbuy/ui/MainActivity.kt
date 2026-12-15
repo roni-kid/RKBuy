@@ -19,13 +19,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.rkbuy.data.RunRepository
 import com.rkbuy.data.SettingsStore
 import com.rkbuy.data.SimRef
 import com.rkbuy.engine.RunEngine
@@ -34,6 +35,7 @@ import com.rkbuy.engine.RunService
 import com.rkbuy.flow.Catalog
 import com.rkbuy.flow.NetworkCatalog
 import com.rkbuy.log.AppLog
+import com.rkbuy.ui.settings.SettingsActions
 import com.rkbuy.ussd.DialMethod
 import com.rkbuy.ussd.Dialer
 import com.rkbuy.ussd.UssdAccessibilityService
@@ -45,10 +47,11 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var settings: SettingsStore
     private lateinit var catalog: Catalog
+    private lateinit var repository: RunRepository
 
-    /** Bumped on resume / permission results so the status section re-reads everything. */
+    /** Bumped on resume / permission callbacks so checklist & SIM status refresh immediately. */
     private var refreshTick by mutableIntStateOf(0)
-    private var delayedMethod by mutableStateOf(DialMethod.ACTION_CALL)
+    private var explicitPermissionRequest: Boolean = false
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
@@ -58,19 +61,35 @@ class MainActivity : ComponentActivity() {
                 }
             )
             refreshTick++
+
+            if (explicitPermissionRequest) {
+                explicitPermissionRequest = false
+                val permanentlyBlocked = result.entries.any { (perm, isGranted) ->
+                    !isGranted && !ActivityCompat.shouldShowRequestPermissionRationale(this, perm)
+                }
+                if (permanentlyBlocked) {
+                    Toast.makeText(
+                        this,
+                        "Allow permission in App Info (tap ⋮ -> Allow restricted settings if greyed out)",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    openAppInfo()
+                }
+            }
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settings = SettingsStore(applicationContext)
         catalog = Catalog.loadFromAssets(applicationContext)
+        repository = RunRepository.from(applicationContext)
 
+        // Section 15: ask for notification (and runtime phone/SMS) permissions on first launch.
         if (savedInstanceState == null) {
-            requestMissingPermissions()
+            requestAllMissingPermissions(fromUserTap = false)
         }
 
-        // Per Section 15: keep screen awake while a foreground run is active (except during an
-        // explicit screen-off delayed test).
+        // Section 15: keep screen awake while an active foreground run is executing.
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 combine(RunService.snapshot, RunService.isScreenOffRun) { snap, screenOff ->
@@ -87,32 +106,59 @@ class MainActivity : ComponentActivity() {
 
         val networkIds = catalog.networks.keys
         setContent {
-            Phase4Screen(
+            RKBuyAppShell(
                 catalog = catalog,
+                repository = repository,
                 refreshTick = refreshTick,
-                status = { readStatus() },
-                sims = { Dialer.listSims(this) },
-                mappingFlow = settings.simMapping(networkIds),
+                readDevicePermissions = { readDevicePermissions() },
+                listSims = { Dialer.listSims(this) },
+                simMappingFlow = settings.simMapping(networkIds),
                 dryRunEnabledFlow = settings.dryRunEnabled,
                 maxRepeatCapFlow = settings.maxRepeatCap,
                 smsTimeoutSecondsFlow = settings.smsConfirmationTimeoutSeconds,
-                accessibilityConnected = UssdAccessibilityService.connected,
-                runSnapshotFlow = RunService.snapshot,
-                discoveredOffersFlow = RunService.discoveredOffersByFlow,
-                logEntries = AppLog.entries,
-                delayedMethod = delayedMethod,
-                actions = Phase4Actions(
-                    requestPermissions = { requestMissingPermissions(force = true) },
-                    openAccessibilitySettings = { openSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
-                    openAppInfo = {
-                        openSettings(
-                            Intent(
-                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                Uri.fromParts("package", packageName, null),
+                darkThemeFlow = settings.darkTheme,
+                accessibilityConnectedFlow = UssdAccessibilityService.connected,
+                onStartRun = { request, sim -> startRun(request, sim) },
+                onStopRun = { RunService.stopRun(this) },
+                onDeleteRun = { runId ->
+                    lifecycleScope.launch { repository.deleteRun(runId) }
+                },
+                onClearHistory = {
+                    lifecycleScope.launch { repository.clearHistory() }
+                },
+                settingsActions = SettingsActions(
+                    openAccessibilitySettings = {
+                        openSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    },
+                    openAppInfoRestrictedSettings = { openAppInfo() },
+                    requestSmsPermission = {
+                        requestSpecificPermissions(listOf(Manifest.permission.RECEIVE_SMS))
+                    },
+                    requestPhonePermissions = {
+                        requestSpecificPermissions(
+                            listOf(
+                                Manifest.permission.READ_PHONE_STATE,
+                                Manifest.permission.CALL_PHONE,
                             )
                         )
                     },
-                    openBatterySettings = { openSettings(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) },
+                    requestNotificationPermission = {
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            requestSpecificPermissions(listOf(Manifest.permission.POST_NOTIFICATIONS))
+                        } else {
+                            openNotificationSettings()
+                        }
+                    },
+                    openBatterySettings = {
+                        openSettings(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    },
+                    assignSim = { network, sim -> assignSim(network, sim) },
+                    clearSim = { network ->
+                        lifecycleScope.launch {
+                            settings.clear(network.id)
+                            AppLog.log("${network.displayName} SIM mapping cleared")
+                        }
+                    },
                     setDryRunEnabled = { enabled ->
                         lifecycleScope.launch {
                             settings.setDryRunEnabled(enabled)
@@ -131,23 +177,10 @@ class MainActivity : ComponentActivity() {
                             AppLog.log("SMS confirmation timeout set to ${sec}s")
                         }
                     },
-                    assignSim = { network, sim -> assignSim(network, sim) },
-                    clearSim = { network ->
+                    setDarkTheme = { dark ->
                         lifecycleScope.launch {
-                            settings.clear(network.id)
-                            AppLog.log("${network.displayName} SIM mapping cleared")
+                            settings.setDarkTheme(dark)
                         }
-                    },
-                    onOpenRealPurchaseSheet = { request -> RunService.enterConfirming(request) },
-                    onDismissRealPurchaseSheet = { RunService.cancelConfirming() },
-                    startRun = { request, sim -> startRun(request, sim, screenOffDelay = false) },
-                    startScreenOffDryRun = { request, sim ->
-                        startRun(request.copy(dryRun = true, repeatCount = 1), sim, screenOffDelay = true)
-                    },
-                    stopRun = { RunService.stopRun(this) },
-                    setDelayedMethod = {
-                        delayedMethod = it
-                        AppLog.log("Screen-off delayed dial method set to ${it.displayName}")
                     },
                     copyLog = { copyLog() },
                     shareLog = { shareLog() },
@@ -162,32 +195,47 @@ class MainActivity : ComponentActivity() {
         refreshTick++
     }
 
-    private fun requestMissingPermissions(force: Boolean = false) {
+    private fun requestAllMissingPermissions(fromUserTap: Boolean) {
         val wanted = buildList {
+            if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
             add(Manifest.permission.READ_PHONE_STATE)
             add(Manifest.permission.CALL_PHONE)
             add(Manifest.permission.RECEIVE_SMS)
-            if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
         }
         val missing = wanted.filter { !granted(it) }
         if (missing.isNotEmpty()) {
+            explicitPermissionRequest = fromUserTap
             permissionLauncher.launch(missing.toTypedArray())
-        } else if (force) {
-            Toast.makeText(this, "All permissions already granted", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun granted(permission: String) =
+    private fun requestSpecificPermissions(permissions: List<String>) {
+        val missing = permissions.filter { !granted(it) }
+        if (missing.isEmpty()) {
+            Toast.makeText(this, "Permission is already granted", Toast.LENGTH_SHORT).show()
+            openAppInfo()
+            return
+        }
+        explicitPermissionRequest = true
+        permissionLauncher.launch(missing.toTypedArray())
+    }
+
+    private fun granted(permission: String): Boolean =
         ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
 
-    private fun readStatus(): SetupStatus {
+    private fun readDevicePermissions(): DevicePermissionSnapshot {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        return SetupStatus(
+        val notificationsOk = if (Build.VERSION.SDK_INT >= 33) {
+            granted(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            true
+        }
+        return DevicePermissionSnapshot(
             accessibilityEnabled = isAccessibilityServiceEnabled(),
-            callPhone = granted(Manifest.permission.CALL_PHONE),
-            readPhoneState = granted(Manifest.permission.READ_PHONE_STATE),
-            receiveSms = granted(Manifest.permission.RECEIVE_SMS),
-            postNotifications = if (Build.VERSION.SDK_INT >= 33) granted(Manifest.permission.POST_NOTIFICATIONS) else null,
+            callPhoneGranted = granted(Manifest.permission.CALL_PHONE),
+            readPhoneStateGranted = granted(Manifest.permission.READ_PHONE_STATE),
+            receiveSmsGranted = granted(Manifest.permission.RECEIVE_SMS),
+            postNotificationsGranted = notificationsOk,
             batteryUnrestricted = pm.isIgnoringBatteryOptimizations(packageName),
         )
     }
@@ -200,7 +248,25 @@ class MainActivity : ComponentActivity() {
         val component = ComponentName(this, UssdAccessibilityService::class.java)
         val full = component.flattenToString()
         val short = component.flattenToShortString()
-        return enabled.split(':').any { it.equals(full, ignoreCase = true) || it.equals(short, ignoreCase = true) }
+        return enabled.split(':').any {
+            it.equals(full, ignoreCase = true) || it.equals(short, ignoreCase = true)
+        }
+    }
+
+    private fun openAppInfo() {
+        openSettings(
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", packageName, null),
+            )
+        )
+    }
+
+    private fun openNotificationSettings() {
+        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        }
+        openSettings(intent)
     }
 
     private fun openSettings(intent: Intent) {
@@ -226,6 +292,7 @@ class MainActivity : ComponentActivity() {
         val network = request.network
         if (!granted(Manifest.permission.CALL_PHONE)) {
             AppLog.log("CALL_PHONE not granted yet - asking")
+            explicitPermissionRequest = true
             permissionLauncher.launch(arrayOf(Manifest.permission.CALL_PHONE))
             return false
         }
@@ -236,6 +303,7 @@ class MainActivity : ComponentActivity() {
             val msg = "Grant RECEIVE_SMS permission so RK Buy can read the carrier confirmation SMS."
             AppLog.log("RUN BLOCKED: $msg")
             Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            explicitPermissionRequest = true
             permissionLauncher.launch(arrayOf(Manifest.permission.RECEIVE_SMS))
             return false
         }
@@ -246,7 +314,7 @@ class MainActivity : ComponentActivity() {
             return false
         }
         if (Dialer.findSim(this, sim) == null) {
-            val msg = "${network.displayName} SIM not found among current SIMs. Re-map it."
+            val msg = "${network.displayName} SIM not found among current SIMs. Re-map it in Settings."
             AppLog.log(msg)
             Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             return false
@@ -254,8 +322,8 @@ class MainActivity : ComponentActivity() {
         return true
     }
 
-    private fun startRun(request: RunRequest, sim: SimRef, screenOffDelay: Boolean) {
-        if (!ensurePrerequisites(request, sim)) return
+    private fun startRun(request: RunRequest, sim: SimRef): Boolean {
+        if (!ensurePrerequisites(request, sim)) return false
         val range = request.flow.amountInput
         if (range != null && range.validate(request.amountInput) == null) {
             Toast.makeText(
@@ -263,27 +331,25 @@ class MainActivity : ComponentActivity() {
                 "Enter an amount between ${range.minDisplay} and ${range.maxDisplay}",
                 Toast.LENGTH_LONG,
             ).show()
-            return
+            return false
         }
-        if (screenOffDelay) {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
-        val started = RunService.startRun(
+        return RunService.startRun(
             context = this,
             request = request,
             sim = sim,
-            dialMethod = if (screenOffDelay) delayedMethod else DialMethod.ACTION_CALL,
-            delaySeconds = if (screenOffDelay) RunService.SCREEN_OFF_DELAY_SECONDS else 0,
-            isScreenOffTest = screenOffDelay,
+            dialMethod = DialMethod.ACTION_CALL,
+            delaySeconds = 0,
+            isScreenOffTest = false,
         )
-        if (started && screenOffDelay) {
-            Toast.makeText(this, "15 s countdown started — lock the screen now!", Toast.LENGTH_LONG).show()
-        }
     }
 
     private fun copyLog() {
         val text = AppLog.fullText()
-        val clip = if (text.length > 400_000) "(log truncated to last 400k chars)\n" + text.takeLast(400_000) else text
+        val clip = if (text.length > 400_000) {
+            "(log truncated to last 400k chars)\n" + text.takeLast(400_000)
+        } else {
+            text
+        }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("RK Buy log", clip))
         Toast.makeText(this, "Log copied", Toast.LENGTH_SHORT).show()

@@ -9,7 +9,7 @@ class RKBuyApp : Application() {
         super.onCreate()
         AppLog.init(this)
         NotificationHelper.registerChannels(this)
-        AppLog.log("App process started (RK Buy Phase 5+7 Stage 1, version ${BuildConfigInfo.versionName(this)})")
+        AppLog.log("App process started (RK Buy v${BuildConfigInfo.versionName(this)})")
     }
 }
 
