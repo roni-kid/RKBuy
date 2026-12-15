@@ -31,8 +31,16 @@ class SettingsStore(private val context: Context) {
         const val MIN_REPEAT_CAP = 1
         const val MAX_REPEAT_CAP_LIMIT = 20
 
+        const val DEFAULT_SMS_TIMEOUT_SECONDS = 90
+        const val MIN_SMS_TIMEOUT_SECONDS = 30
+        const val MAX_SMS_TIMEOUT_SECONDS = 180
+
+        const val DEFAULT_DARK_THEME = true
+
         private val KEY_DRY_RUN_ENABLED = booleanPreferencesKey("dry_run_enabled")
         private val KEY_MAX_REPEAT_CAP = intPreferencesKey("max_repeat_cap")
+        private val KEY_SMS_TIMEOUT_SECONDS = intPreferencesKey("sms_confirmation_timeout_seconds")
+        private val KEY_DARK_THEME = booleanPreferencesKey("dark_theme")
     }
 
     private fun idKey(networkId: String) = stringPreferencesKey("${networkId}_account_id")
@@ -47,6 +55,15 @@ class SettingsStore(private val context: Context) {
             .coerceIn(MIN_REPEAT_CAP, MAX_REPEAT_CAP_LIMIT)
     }
 
+    val smsConfirmationTimeoutSeconds: Flow<Int> = context.dataStore.data.map { prefs ->
+        (prefs[KEY_SMS_TIMEOUT_SECONDS] ?: DEFAULT_SMS_TIMEOUT_SECONDS)
+            .coerceIn(MIN_SMS_TIMEOUT_SECONDS, MAX_SMS_TIMEOUT_SECONDS)
+    }
+
+    val darkTheme: Flow<Boolean> = context.dataStore.data.map { prefs ->
+        prefs[KEY_DARK_THEME] ?: DEFAULT_DARK_THEME
+    }
+
     suspend fun setDryRunEnabled(enabled: Boolean) {
         context.dataStore.edit { prefs ->
             prefs[KEY_DRY_RUN_ENABLED] = enabled
@@ -57,6 +74,19 @@ class SettingsStore(private val context: Context) {
         val clamped = cap.coerceIn(MIN_REPEAT_CAP, MAX_REPEAT_CAP_LIMIT)
         context.dataStore.edit { prefs ->
             prefs[KEY_MAX_REPEAT_CAP] = clamped
+        }
+    }
+
+    suspend fun setSmsConfirmationTimeoutSeconds(seconds: Int) {
+        val clamped = seconds.coerceIn(MIN_SMS_TIMEOUT_SECONDS, MAX_SMS_TIMEOUT_SECONDS)
+        context.dataStore.edit { prefs ->
+            prefs[KEY_SMS_TIMEOUT_SECONDS] = clamped
+        }
+    }
+
+    suspend fun setDarkTheme(dark: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[KEY_DARK_THEME] = dark
         }
     }
 

@@ -1,7 +1,13 @@
 package com.rkbuy.engine
 
 import com.rkbuy.confirm.Classification
+import com.rkbuy.confirm.IncomingSms
 import com.rkbuy.confirm.ResultClassifier
+import com.rkbuy.data.PurchaseEntity
+import com.rkbuy.data.RunEntity
+import com.rkbuy.data.RunHistoryRecorder
+import com.rkbuy.data.RunOutcome
+import com.rkbuy.data.SettingsStore
 import com.rkbuy.flow.FailureReason
 import com.rkbuy.flow.FlowDefinition
 import com.rkbuy.flow.MatchResult
@@ -26,28 +32,39 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Unified, 100% network-agnostic purchase & dry-run state machine (Section 7, 10, 12 Phase 4).
+ * Unified, 100% network-agnostic purchase & dry-run state machine (Phases 4, 5 & 7 Core).
  *
- * Safety invariants:
+ * Safety invariants (Sections 7, 9, 10):
  * - Zero Telecel or MTN strings or dial codes in code: every dial code, menu label, bundle,
  *   payment label, and classification pattern comes from `catalog.json`.
+ * - NEVER types, stores, or logs a PIN. During [RunPhase.HALT_FOR_PIN], the engine alerts the
+ *   owner via [UssdDriver.onPinNeeded] and waits hands-off while the owner enters their PIN in
+ *   the system USSD dialog.
+ * - For PIN-based payment methods (`telecel_cash`, `momo`), interim USSD text such as
+ *   `"your request will be processed shortly"` is NOT counted as a success; the engine waits up
+ *   to `smsConfirmationTimeoutSeconds` (default 90 s) on both USSD and [UssdDriver.smsMessages]
+ *   for a positive `patterns.success` match.
  * - Only a positive match in `ResultClassifier` (`patterns.success`) counts as [RunPhase.SUCCESS].
- * - Any failure, unknown screen, PIN prompt (in Phase 4), or drop stops the run immediately with
- *   NO automatic retry.
- * - Any timeout or session drop AFTER entering [RunPhase.SUBMITTING] marks [StopReason.UNCONFIRMED]
- *   with [UNCONFIRMED_WARNING_MESSAGE].
- * - In dry-run mode (`dryRun == true`), always stops at [RunPhase.AT_PAYMENT] and calls `dismiss()`,
- *   never selecting a payment option or submitting a purchase.
+ * - Any timeout or session drop AFTER payment submission (or after PIN submission without a
+ *   positive confirmation) marks [StopReason.UNCONFIRMED] with [UNCONFIRMED_WARNING_MESSAGE] and
+ *   NEVER retries automatically.
+ * - Every run and every purchase attempt (with raw final USSD/SMS text) is persisted via
+ *   [historyRecorder].
  */
 class RunEngine(
     private val driver: UssdDriver,
+    private val historyRecorder: RunHistoryRecorder? = null,
     private val maxForwardPages: Int = DEFAULT_MAX_FORWARD_PAGES,
     private val screenTimeoutMs: Long = DEFAULT_SCREEN_TIMEOUT_MS,
     private val resultTimeoutMs: Long = DEFAULT_RESULT_TIMEOUT_MS,
+    private val pinEntryTimeoutMs: Long = DEFAULT_PIN_ENTRY_TIMEOUT_MS,
+    private val pinDialogPollMs: Long = DEFAULT_PIN_DIALOG_POLL_MS,
+    private val smsConfirmationTimeoutOverrideMs: Long? = null,
     private val replySettleMs: Long = DEFAULT_REPLY_SETTLE_MS,
     private val paymentPreviewMs: Long = DEFAULT_PAYMENT_PREVIEW_MS,
     private val cooldownMs: Long = DEFAULT_COOLDOWN_MS,
     private val dismissVerifyMs: Long = DEFAULT_DISMISS_VERIFY_MS,
+    private val clockMillis: () -> Long = { System.currentTimeMillis() },
     private val onSnapshot: (RunSnapshot) -> Unit = {},
 ) {
     companion object {
@@ -56,6 +73,8 @@ class RunEngine(
         const val DEFAULT_MAX_FORWARD_PAGES = 3
         const val DEFAULT_SCREEN_TIMEOUT_MS = 25_000L
         const val DEFAULT_RESULT_TIMEOUT_MS = 30_000L
+        const val DEFAULT_PIN_ENTRY_TIMEOUT_MS = 90_000L
+        const val DEFAULT_PIN_DIALOG_POLL_MS = 500L
         const val DEFAULT_REPLY_SETTLE_MS = 250L
         const val DEFAULT_PAYMENT_PREVIEW_MS = 1_500L
         const val DEFAULT_COOLDOWN_MS = 4_000L
@@ -67,6 +86,7 @@ class RunEngine(
 
     private sealed interface IncomingEvent {
         data class Screen(val screen: UssdScreen) : IncomingEvent
+        data class Sms(val sms: IncomingSms) : IncomingEvent
         data class Dropped(val reason: String) : IncomingEvent
     }
 
@@ -74,6 +94,17 @@ class RunEngine(
         data class Received(val screen: UssdScreen) : WaitOutcome
         data class SessionDropped(val detail: String) : WaitOutcome
         data object TimedOut : WaitOutcome
+    }
+
+    private sealed interface PinSubmissionOutcome {
+        data class Submitted(val firstPostPinEvent: IncomingEvent?) : PinSubmissionOutcome
+        data object TimedOutWithoutSubmission : PinSubmissionOutcome
+    }
+
+    private sealed interface PinConfirmationOutcome {
+        data class Confirmed(val matchedPattern: String, val rawConfirmationText: String) : PinConfirmationOutcome
+        data class Failed(val stopReason: StopReason, val matchedPattern: String, val rawText: String) : PinConfirmationOutcome
+        data class Unconfirmed(val latestObservedText: String?) : PinConfirmationOutcome
     }
 
     private sealed interface StepOutcome {
@@ -86,6 +117,7 @@ class RunEngine(
         allowedDialCodes: Set<String>,
     ): RunSnapshot {
         val targetCount = if (request.dryRun) 1 else request.repeatCount
+        val unitPrice = if (request.dryRun) null else request.computeUnitPrice()
         val totalPrice = if (request.dryRun) null else request.computeTotalPrice()
 
         fun baseSnapshot(
@@ -169,12 +201,124 @@ class RunEngine(
         }
 
         var confirmedCount = 0
+        var activeRunId: Long? = null
+        var currentPurchaseIndex = 1
+        var purchaseSubmittedOrPinEntered = false
+        var currentAttemptRecorded = false
+
+        suspend fun ensureRunRowCreated(): Long? {
+            if (historyRecorder == null) return null
+            activeRunId?.let { return it }
+            val now = clockMillis()
+            val id = historyRecorder.startRun(
+                RunEntity(
+                    startedAtMillis = now,
+                    finishedAtMillis = now,
+                    networkId = network.id,
+                    flowId = flow.id,
+                    flowTitle = flow.title,
+                    bundleLabel = request.effectiveBundleLabel,
+                    unitPrice = unitPrice,
+                    totalPrice = totalPrice,
+                    paymentMethod = request.paymentMethod,
+                    dryRun = request.dryRun,
+                    targetCount = targetCount,
+                    confirmedCount = 0,
+                    outcome = if (request.dryRun) RunOutcome.DRY_RUN else RunOutcome.FAILED,
+                    stopReason = null,
+                    rawFinalText = null,
+                )
+            )
+            activeRunId = id
+            return id
+        }
+
+        suspend fun recordAttemptAndFinishRun(
+            attemptIndex: Int,
+            attemptOutcome: String,
+            runOutcome: String,
+            stopReason: StopReason?,
+            rawText: String?,
+        ) {
+            val runId = ensureRunRowCreated() ?: return
+            val now = clockMillis()
+            historyRecorder?.recordPurchase(
+                PurchaseEntity(
+                    runId = runId,
+                    index = attemptIndex,
+                    timestampMillis = now,
+                    bundleLabel = request.effectiveBundleLabel,
+                    price = unitPrice,
+                    paymentMethod = request.paymentMethod,
+                    outcome = attemptOutcome,
+                    stopReason = stopReason?.name,
+                    rawFinalText = rawText,
+                )
+            )
+            historyRecorder?.finishRun(
+                runId = runId,
+                finishedAtMillis = now,
+                confirmedCount = confirmedCount,
+                outcome = runOutcome,
+                stopReason = stopReason?.name,
+                rawFinalText = rawText,
+            )
+        }
+
+        suspend fun stopPurchaseAndRun(
+            attemptIndex: Int,
+            stopReason: StopReason,
+            statusMessage: String,
+            rawText: String? = null,
+            discoveredOffers: List<MenuOption> = emptyList(),
+        ): RunSnapshot {
+            val outcomeTag = when {
+                stopReason == StopReason.UNCONFIRMED -> RunOutcome.UNCONFIRMED
+                request.dryRun -> RunOutcome.DRY_RUN
+                else -> RunOutcome.FAILED
+            }
+            // Don't record interactive M4M offer discovery probes as failed real purchases.
+            if (discoveredOffers.isEmpty()) {
+                recordAttemptAndFinishRun(
+                    attemptIndex = attemptIndex,
+                    attemptOutcome = outcomeTag,
+                    runOutcome = outcomeTag,
+                    stopReason = stopReason,
+                    rawText = rawText,
+                )
+            } else {
+                activeRunId?.let { id ->
+                    historyRecorder?.finishRun(
+                        runId = id,
+                        finishedAtMillis = clockMillis(),
+                        confirmedCount = confirmedCount,
+                        outcome = RunOutcome.DRY_RUN,
+                        stopReason = stopReason.name,
+                        rawFinalText = rawText,
+                    )
+                }
+            }
+            return emitState(
+                baseSnapshot(
+                    isRunning = false,
+                    phase = RunPhase.STOPPED,
+                    confirmed = confirmedCount,
+                    statusMessage = statusMessage,
+                    stopReason = stopReason,
+                    rawFinalText = rawText,
+                    discoveredOffers = discoveredOffers,
+                )
+            )
+        }
 
         return try {
             coroutineScope {
                 val inbox = Channel<IncomingEvent>(Channel.BUFFERED)
                 val screenJob = launch(start = CoroutineStart.UNDISPATCHED) {
                     driver.screens.collect { inbox.trySend(IncomingEvent.Screen(it)) }
+                }
+                val smsJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                    driver.smsMessages.collect { inbox.trySend(IncomingEvent.Sms(it)) }
                 }
                 val dropJob = launch(start = CoroutineStart.UNDISPATCHED) {
                     driver.sessionDrops.collect { inbox.trySend(IncomingEvent.Dropped(it)) }
@@ -187,8 +331,14 @@ class RunEngine(
                         "REAL PURCHASE ($targetCount x ${request.effectiveBundleLabel}, payment=${request.paymentMethod})"
                     }
                     driver.log("RUN START (${network.id}/${flow.id}): $modeText")
+                    ensureRunRowCreated()
 
                     for (purchaseIndex in 1..targetCount) {
+                        currentPurchaseIndex = purchaseIndex
+                        purchaseSubmittedOrPinEntered = false
+                        currentAttemptRecorded = false
+                        driver.setSmsListening(false)
+                        driver.onPinPromptCleared()
                         while (inbox.tryReceive().isSuccess) {}
 
                         val prefix = if (request.dryRun) {
@@ -209,8 +359,10 @@ class RunEngine(
                         if (!driver.dial(flow.dial)) {
                             val msg = "$prefix: failed to initiate USSD call for ${flow.dial}"
                             driver.log("RUN STOPPED (${flow.id}): $msg")
-                            return@coroutineScope emitState(
-                                baseSnapshot(false, RunPhase.STOPPED, confirmedCount, msg, StopReason.SESSION_DROPPED)
+                            return@coroutineScope stopPurchaseAndRun(
+                                attemptIndex = purchaseIndex,
+                                stopReason = StopReason.SESSION_DROPPED,
+                                statusMessage = msg,
                             )
                         }
 
@@ -222,6 +374,7 @@ class RunEngine(
                             val stepDesc = "$prefix · Step ${stepIdx + 1}/${flow.steps.size} ('${step.match}')"
                             val outcome = navigateMenuStep(
                                 request = request,
+                                purchaseIndex = purchaseIndex,
                                 inbox = inbox,
                                 confirmedCount = confirmedCount,
                                 stepDesc = stepDesc,
@@ -233,6 +386,7 @@ class RunEngine(
                                 nextScreenNumber = { ++screenCounter },
                                 emitState = ::emitState,
                                 buildSnap = ::baseSnapshot,
+                                stopAndRecord = ::stopPurchaseAndRun,
                             )
                             when (outcome) {
                                 is StepOutcome.Stopped -> return@coroutineScope outcome.snapshot
@@ -251,51 +405,42 @@ class RunEngine(
                                 )
                             )
                             val amountScreen = when (
-                                val w = waitForNextScreen(inbox, lastRawScreen, screenTimeoutMs, flow.title)
+                                val w = waitForNextUssdScreen(inbox, lastRawScreen, screenTimeoutMs, flow.title)
                             ) {
                                 is WaitOutcome.TimedOut -> {
                                     dismissQuietly()
                                     val msg = "$prefix: timed out waiting for amount prompt"
                                     driver.log("RUN STOPPED (${flow.id}): $msg")
-                                    return@coroutineScope emitState(
-                                        baseSnapshot(false, RunPhase.STOPPED, confirmedCount, msg, StopReason.TIMEOUT)
-                                    )
+                                    return@coroutineScope stopPurchaseAndRun(purchaseIndex, StopReason.TIMEOUT, msg)
                                 }
                                 is WaitOutcome.SessionDropped -> {
                                     dismissQuietly()
                                     val msg = "$prefix: USSD session dropped before amount input (${w.detail})"
                                     driver.log("RUN STOPPED (${flow.id}): $msg")
-                                    return@coroutineScope emitState(
-                                        baseSnapshot(false, RunPhase.STOPPED, confirmedCount, msg, StopReason.SESSION_DROPPED)
-                                    )
+                                    return@coroutineScope stopPurchaseAndRun(purchaseIndex, StopReason.SESSION_DROPPED, msg)
                                 }
                                 is WaitOutcome.Received -> w.screen
                             }
 
                             logParsedScreen(++screenCounter, flow, amountScreen)
 
-                            checkPreSubmitClassifier(
+                            checkPrePaymentClassifier(
+                                purchaseIndex = purchaseIndex,
                                 network = network,
                                 flow = flow,
                                 screen = amountScreen,
-                                confirmedCount = confirmedCount,
-                                buildSnap = ::baseSnapshot,
-                                emitState = ::emitState,
+                                stopAndRecord = ::stopPurchaseAndRun,
                             )?.let { return@coroutineScope it }
 
                             if (!amountScreen.hasInputField) {
                                 dismissQuietly()
                                 val msg = "$prefix: expected amount input box, but USSD screen had none"
                                 driver.log("RUN STOPPED (${flow.id}): $msg")
-                                return@coroutineScope emitState(
-                                    baseSnapshot(
-                                        isRunning = false,
-                                        phase = RunPhase.STOPPED,
-                                        confirmed = confirmedCount,
-                                        statusMessage = msg,
-                                        stopReason = StopReason.UNKNOWN_SCREEN,
-                                        rawFinalText = amountScreen.messageText,
-                                    )
+                                return@coroutineScope stopPurchaseAndRun(
+                                    purchaseIndex,
+                                    StopReason.UNKNOWN_SCREEN,
+                                    msg,
+                                    amountScreen.messageText,
                                 )
                             }
 
@@ -309,21 +454,17 @@ class RunEngine(
                             )
                             driver.log("RUN NAVIGATING (${flow.id}): entering validated amount '$validatedAmount'")
                             if (replySettleMs > 0) delay(replySettleMs)
-                            while (inbox.tryReceive().isSuccess) {}
+                            drainScreenAndDropEvents(inbox)
 
                             if (!driver.reply(validatedAmount)) {
                                 dismissQuietly()
                                 val msg = "$prefix: failed to send amount '$validatedAmount'"
                                 driver.log("RUN STOPPED (${flow.id}): $msg")
-                                return@coroutineScope emitState(
-                                    baseSnapshot(
-                                        isRunning = false,
-                                        phase = RunPhase.STOPPED,
-                                        confirmed = confirmedCount,
-                                        statusMessage = msg,
-                                        stopReason = StopReason.SESSION_DROPPED,
-                                        rawFinalText = amountScreen.messageText,
-                                    )
+                                return@coroutineScope stopPurchaseAndRun(
+                                    purchaseIndex,
+                                    StopReason.SESSION_DROPPED,
+                                    msg,
+                                    amountScreen.messageText,
                                 )
                             }
                             lastRawScreen = amountScreen.messageText
@@ -341,6 +482,7 @@ class RunEngine(
 
                         val bundleOutcome = navigateMenuStep(
                             request = request,
+                            purchaseIndex = purchaseIndex,
                             inbox = inbox,
                             confirmedCount = confirmedCount,
                             stepDesc = bundleDesc,
@@ -352,6 +494,7 @@ class RunEngine(
                             nextScreenNumber = { ++screenCounter },
                             emitState = ::emitState,
                             buildSnap = ::baseSnapshot,
+                            stopAndRecord = ::stopPurchaseAndRun,
                         )
                         when (bundleOutcome) {
                             is StepOutcome.Stopped -> return@coroutineScope bundleOutcome.snapshot
@@ -368,31 +511,26 @@ class RunEngine(
                             )
                         )
                         val paymentScreen = when (
-                            val w = waitForNextScreen(inbox, lastRawScreen, screenTimeoutMs, flow.title)
+                            val w = waitForNextUssdScreen(inbox, lastRawScreen, screenTimeoutMs, flow.title)
                         ) {
                             is WaitOutcome.TimedOut -> {
                                 dismissQuietly()
                                 val msg = "$prefix: timed out waiting for payment screen"
                                 driver.log("RUN STOPPED (${flow.id}): $msg")
-                                return@coroutineScope emitState(
-                                    baseSnapshot(false, RunPhase.STOPPED, confirmedCount, msg, StopReason.TIMEOUT)
-                                )
+                                return@coroutineScope stopPurchaseAndRun(purchaseIndex, StopReason.TIMEOUT, msg)
                             }
                             is WaitOutcome.SessionDropped -> {
                                 dismissQuietly()
                                 val msg = "$prefix: USSD session dropped before payment screen (${w.detail})"
                                 driver.log("RUN STOPPED (${flow.id}): $msg")
-                                return@coroutineScope emitState(
-                                    baseSnapshot(false, RunPhase.STOPPED, confirmedCount, msg, StopReason.SESSION_DROPPED)
-                                )
+                                return@coroutineScope stopPurchaseAndRun(purchaseIndex, StopReason.SESSION_DROPPED, msg)
                             }
                             is WaitOutcome.Received -> w.screen
                         }
 
                         val parsedPayment = logParsedScreen(++screenCounter, flow, paymentScreen)
-
-                        // Check if carrier returned an immediate failure screen instead of payment options.
                         val paymentClassification = ResultClassifier.classify(paymentScreen.messageText, network.patterns)
+
                         if (paymentClassification is Classification.Failure) {
                             dismissQuietly()
                             val reason = if (paymentClassification.isInsufficientBalance) {
@@ -402,15 +540,11 @@ class RunEngine(
                             }
                             val msg = "$prefix: failed ('${paymentClassification.matchedPattern}')"
                             driver.log("RUN STOPPED (${flow.id}): $reason — $msg")
-                            return@coroutineScope emitState(
-                                baseSnapshot(
-                                    isRunning = false,
-                                    phase = RunPhase.STOPPED,
-                                    confirmed = confirmedCount,
-                                    statusMessage = msg,
-                                    stopReason = reason,
-                                    rawFinalText = paymentScreen.messageText,
-                                )
+                            return@coroutineScope stopPurchaseAndRun(
+                                purchaseIndex,
+                                reason,
+                                msg,
+                                paymentScreen.messageText,
                             )
                         }
 
@@ -437,6 +571,13 @@ class RunEngine(
                             if (paymentPreviewMs > 0) delay(paymentPreviewMs)
                             val dismissed = dismissQuietly()
                             driver.log("DRY RUN COMPLETE (${flow.id}): cancelled at payment screen (dismiss()=$dismissed)")
+                            recordAttemptAndFinishRun(
+                                attemptIndex = 1,
+                                attemptOutcome = RunOutcome.DRY_RUN,
+                                runOutcome = RunOutcome.DRY_RUN,
+                                stopReason = null,
+                                rawText = paymentScreen.messageText,
+                            )
                             return@coroutineScope emitState(
                                 baseSnapshot(
                                     isRunning = false,
@@ -448,255 +589,456 @@ class RunEngine(
                             )
                         }
 
-                        // 3b. LIVE PURCHASE: Phase 4 supports Airtime only; PIN methods wait for Phase 5.
-                        if (request.paymentMethod != PAYMENT_METHOD_AIRTIME) {
-                            dismissQuietly()
-                            driver.log("RUN STOPPED (${flow.id}): $PHASE5_PIN_FLOW_MESSAGE")
-                            return@coroutineScope emitState(
-                                baseSnapshot(
-                                    isRunning = false,
-                                    phase = RunPhase.STOPPED,
-                                    confirmed = confirmedCount,
-                                    statusMessage = PHASE5_PIN_FLOW_MESSAGE,
-                                    stopReason = StopReason.USER_STOPPED,
-                                    rawFinalText = paymentScreen.messageText,
-                                )
-                            )
-                        }
-
-                        // Safety: Airtime flow must NEVER proceed if a PIN prompt appeared!
-                        if (paymentClassification is Classification.PinPrompt) {
-                            dismissQuietly()
-                            val msg = "Safety stop: unexpected PIN prompt appeared during Airtime purchase"
-                            driver.log("SAFETY STOP (${flow.id}): $msg")
-                            return@coroutineScope emitState(
-                                baseSnapshot(
-                                    isRunning = false,
-                                    phase = RunPhase.STOPPED,
-                                    confirmed = confirmedCount,
-                                    statusMessage = msg,
-                                    stopReason = StopReason.UNKNOWN_SCREEN,
-                                    rawFinalText = paymentScreen.messageText,
-                                )
-                            )
-                        }
-
-                        if (!paymentScreen.hasInputField) {
-                            dismissQuietly()
-                            val msg = "$prefix: payment screen has no input field"
-                            driver.log("RUN STOPPED (${flow.id}): $msg")
-                            return@coroutineScope emitState(
-                                baseSnapshot(
-                                    isRunning = false,
-                                    phase = RunPhase.STOPPED,
-                                    confirmed = confirmedCount,
-                                    statusMessage = msg,
-                                    stopReason = StopReason.MENU_CHANGED,
-                                    rawFinalText = paymentScreen.messageText,
-                                )
-                            )
-                        }
-
-                        val paymentLabel = network.paymentLabels[request.paymentMethod]
-                        if (paymentLabel.isNullOrBlank()) {
-                            dismissQuietly()
-                            val msg = "No paymentLabel configured in catalog.json for '${request.paymentMethod}'"
-                            driver.log("RUN STOPPED (${flow.id}): $msg")
-                            return@coroutineScope emitState(
-                                baseSnapshot(
-                                    isRunning = false,
-                                    phase = RunPhase.STOPPED,
-                                    confirmed = confirmedCount,
-                                    statusMessage = msg,
-                                    stopReason = StopReason.MENU_CHANGED,
-                                    rawFinalText = paymentScreen.messageText,
-                                )
-                            )
-                        }
-
-                        val paymentMatch = Matcher.match(parsedPayment, target = paymentLabel)
-                        val paymentOption = when (paymentMatch) {
-                            is MatchResult.MenuChanged -> {
+                        // 3b. LIVE PURCHASE — Branch 1: AIRTIME (automatic USSD submission & USSD confirmation)
+                        if (request.paymentMethod == PAYMENT_METHOD_AIRTIME) {
+                            if (paymentClassification is Classification.PinPrompt) {
                                 dismissQuietly()
-                                val msg = "$prefix: MENU_CHANGED (${paymentMatch.reason}) matching payment '$paymentLabel'"
-                                driver.log("RUN STOPPED (${flow.id}): $msg\n${paymentMatch.rawScreen}")
-                                return@coroutineScope emitState(
-                                    baseSnapshot(
-                                        isRunning = false,
-                                        phase = RunPhase.STOPPED,
-                                        confirmed = confirmedCount,
-                                        statusMessage = msg,
-                                        stopReason = StopReason.MENU_CHANGED,
-                                        rawFinalText = paymentMatch.rawScreen,
-                                    )
+                                val msg = "Safety stop: unexpected PIN prompt appeared during Airtime purchase"
+                                driver.log("SAFETY STOP (${flow.id}): $msg")
+                                return@coroutineScope stopPurchaseAndRun(
+                                    purchaseIndex,
+                                    StopReason.UNKNOWN_SCREEN,
+                                    msg,
+                                    paymentScreen.messageText,
                                 )
                             }
-                            is MatchResult.Matched -> paymentMatch.option
-                        }
+                            if (!paymentScreen.hasInputField) {
+                                dismissQuietly()
+                                val msg = "$prefix: payment screen has no input field"
+                                driver.log("RUN STOPPED (${flow.id}): $msg")
+                                return@coroutineScope stopPurchaseAndRun(
+                                    purchaseIndex,
+                                    StopReason.MENU_CHANGED,
+                                    msg,
+                                    paymentScreen.messageText,
+                                )
+                            }
+                            val paymentLabel = network.paymentLabels[request.paymentMethod]
+                            if (paymentLabel.isNullOrBlank()) {
+                                dismissQuietly()
+                                val msg = "No paymentLabel configured in catalog.json for '${request.paymentMethod}'"
+                                driver.log("RUN STOPPED (${flow.id}): $msg")
+                                return@coroutineScope stopPurchaseAndRun(
+                                    purchaseIndex,
+                                    StopReason.MENU_CHANGED,
+                                    msg,
+                                    paymentScreen.messageText,
+                                )
+                            }
+                            val paymentMatch = Matcher.match(parsedPayment, target = paymentLabel)
+                            val paymentOption = when (paymentMatch) {
+                                is MatchResult.MenuChanged -> {
+                                    dismissQuietly()
+                                    val msg = "$prefix: MENU_CHANGED (${paymentMatch.reason}) matching payment '$paymentLabel'"
+                                    driver.log("RUN STOPPED (${flow.id}): $msg\n${paymentMatch.rawScreen}")
+                                    return@coroutineScope stopPurchaseAndRun(
+                                        purchaseIndex,
+                                        StopReason.MENU_CHANGED,
+                                        msg,
+                                        paymentMatch.rawScreen,
+                                    )
+                                }
+                                is MatchResult.Matched -> paymentMatch.option
+                            }
 
-                        // 4. SUBMITTING -> WAIT_RESULT
-                        emitState(
-                            baseSnapshot(
-                                isRunning = true,
-                                phase = RunPhase.SUBMITTING,
-                                confirmed = confirmedCount,
-                                statusMessage = "$prefix: submitting '${paymentOption.label}' (${paymentOption.number})...",
-                            )
-                        )
-                        driver.log(
-                            "RUN SUBMITTING (${flow.id} #$purchaseIndex): selecting '${paymentOption.label}' " +
-                                "(option '${paymentOption.number}')"
-                        )
-                        if (replySettleMs > 0) delay(replySettleMs)
-                        while (inbox.tryReceive().isSuccess) {}
-
-                        val submitSent = driver.reply(paymentOption.number)
-                        if (!submitSent) {
-                            // Once in SUBMITTING, we cannot be sure whether the click reached the carrier;
-                            // fail conservatively as UNCONFIRMED with no retry.
-                            dismissQuietly()
-                            driver.log("RUN UNCONFIRMED (${flow.id}): reply() returned false during SUBMITTING")
-                            return@coroutineScope emitState(
+                            // SUBMITTING -> WAIT_RESULT
+                            purchaseSubmittedOrPinEntered = true
+                            emitState(
                                 baseSnapshot(
-                                    isRunning = false,
-                                    phase = RunPhase.STOPPED,
+                                    isRunning = true,
+                                    phase = RunPhase.SUBMITTING,
                                     confirmed = confirmedCount,
-                                    statusMessage = UNCONFIRMED_WARNING_MESSAGE,
-                                    stopReason = StopReason.UNCONFIRMED,
-                                    rawFinalText = paymentScreen.messageText,
+                                    statusMessage = "$prefix: submitting '${paymentOption.label}' (${paymentOption.number})...",
                                 )
                             )
-                        }
-
-                        emitState(
-                            baseSnapshot(
-                                isRunning = true,
-                                phase = RunPhase.WAIT_RESULT,
-                                confirmed = confirmedCount,
-                                statusMessage = "$prefix: waiting for confirmation...",
+                            driver.log(
+                                "RUN SUBMITTING (${flow.id} #$purchaseIndex): selecting '${paymentOption.label}' " +
+                                    "(option '${paymentOption.number}')"
                             )
-                        )
+                            if (replySettleMs > 0) delay(replySettleMs)
+                            drainScreenAndDropEvents(inbox)
 
-                        // Post-SUBMITTING: any timeout or session drop MUST mark UNCONFIRMED (never TIMEOUT!).
-                        val resultScreen = when (
-                            val w = waitForNextScreen(inbox, paymentScreen.messageText, resultTimeoutMs, flow.title)
-                        ) {
-                            is WaitOutcome.TimedOut -> {
+                            if (!driver.reply(paymentOption.number)) {
                                 dismissQuietly()
-                                driver.log(
-                                    "RUN UNCONFIRMED (${flow.id} #$purchaseIndex): timed out after SUBMITTING! " +
-                                        "Stopping with UNCONFIRMED (no retry)."
-                                )
-                                return@coroutineScope emitState(
-                                    baseSnapshot(
-                                        isRunning = false,
-                                        phase = RunPhase.STOPPED,
-                                        confirmed = confirmedCount,
-                                        statusMessage = UNCONFIRMED_WARNING_MESSAGE,
-                                        stopReason = StopReason.UNCONFIRMED,
-                                    )
+                                driver.log("RUN UNCONFIRMED (${flow.id}): reply() returned false during SUBMITTING")
+                                return@coroutineScope stopPurchaseAndRun(
+                                    purchaseIndex,
+                                    StopReason.UNCONFIRMED,
+                                    UNCONFIRMED_WARNING_MESSAGE,
+                                    paymentScreen.messageText,
                                 )
                             }
-                            is WaitOutcome.SessionDropped -> {
-                                dismissQuietly()
-                                driver.log(
-                                    "RUN UNCONFIRMED (${flow.id} #$purchaseIndex): dialog/session dropped after SUBMITTING " +
-                                        "(${w.detail})! Stopping with UNCONFIRMED (no retry)."
+
+                            emitState(
+                                baseSnapshot(
+                                    isRunning = true,
+                                    phase = RunPhase.WAIT_RESULT,
+                                    confirmed = confirmedCount,
+                                    statusMessage = "$prefix: waiting for confirmation...",
                                 )
-                                return@coroutineScope emitState(
-                                    baseSnapshot(
-                                        isRunning = false,
-                                        phase = RunPhase.STOPPED,
-                                        confirmed = confirmedCount,
-                                        statusMessage = UNCONFIRMED_WARNING_MESSAGE,
-                                        stopReason = StopReason.UNCONFIRMED,
+                            )
+
+                            val resultScreen = when (
+                                val w = waitForNextUssdScreen(inbox, paymentScreen.messageText, resultTimeoutMs, flow.title)
+                            ) {
+                                is WaitOutcome.TimedOut -> {
+                                    dismissQuietly()
+                                    driver.log("RUN UNCONFIRMED (${flow.id} #$purchaseIndex): timed out after SUBMITTING")
+                                    return@coroutineScope stopPurchaseAndRun(
+                                        purchaseIndex,
+                                        StopReason.UNCONFIRMED,
+                                        UNCONFIRMED_WARNING_MESSAGE,
                                     )
-                                )
+                                }
+                                is WaitOutcome.SessionDropped -> {
+                                    dismissQuietly()
+                                    driver.log("RUN UNCONFIRMED (${flow.id} #$purchaseIndex): session dropped after SUBMITTING (${w.detail})")
+                                    return@coroutineScope stopPurchaseAndRun(
+                                        purchaseIndex,
+                                        StopReason.UNCONFIRMED,
+                                        UNCONFIRMED_WARNING_MESSAGE,
+                                    )
+                                }
+                                is WaitOutcome.Received -> w.screen
                             }
-                            is WaitOutcome.Received -> w.screen
-                        }
 
-                        logParsedScreen(++screenCounter, flow, resultScreen)
+                            logParsedScreen(++screenCounter, flow, resultScreen)
 
-                        when (val classification = ResultClassifier.classify(resultScreen.messageText, network.patterns)) {
-                            is Classification.Success -> {
-                                confirmedCount++
+                            when (val classification = ResultClassifier.classify(resultScreen.messageText, network.patterns)) {
+                                is Classification.Success -> {
+                                    confirmedCount++
+                                    purchaseSubmittedOrPinEntered = false
+                                    currentAttemptRecorded = true
+                                    recordConfirmedPurchase(
+                                        runId = activeRunId,
+                                        attemptIndex = purchaseIndex,
+                                        bundleLabel = request.effectiveBundleLabel,
+                                        unitPrice = unitPrice,
+                                        paymentMethod = request.paymentMethod,
+                                        rawText = resultScreen.messageText,
+                                    )
+                                    driver.log(
+                                        "PURCHASE CONFIRMED ($confirmedCount of $targetCount, matched '${classification.matchedPattern}'):\n" +
+                                            resultScreen.messageText
+                                    )
+                                    dismissQuietly()
+                                    emitState(
+                                        baseSnapshot(
+                                            isRunning = confirmedCount < targetCount,
+                                            phase = RunPhase.SUCCESS,
+                                            confirmed = confirmedCount,
+                                            statusMessage = "$confirmedCount of $targetCount confirmed",
+                                            rawFinalText = resultScreen.messageText,
+                                        )
+                                    )
+                                    if (confirmedCount < targetCount && cooldownMs > 0) {
+                                        driver.log("RUN COOLDOWN (${flow.id}): waiting ${cooldownMs} ms before purchase ${purchaseIndex + 1}...")
+                                        delay(cooldownMs)
+                                    }
+                                }
+
+                                is Classification.Failure -> {
+                                    dismissQuietly()
+                                    val reason = if (classification.isInsufficientBalance) {
+                                        StopReason.INSUFFICIENT_BALANCE
+                                    } else {
+                                        StopReason.REQUEST_FAILED
+                                    }
+                                    val msg = "Stopped ($reason): matched '${classification.matchedPattern}' — no retry"
+                                    driver.log("RUN STOPPED (${flow.id}): $msg\n${resultScreen.messageText}")
+                                    return@coroutineScope stopPurchaseAndRun(
+                                        purchaseIndex,
+                                        reason,
+                                        msg,
+                                        resultScreen.messageText,
+                                    )
+                                }
+
+                                is Classification.PinPrompt -> {
+                                    dismissQuietly()
+                                    val msg = "Safety stop: PIN prompt appeared after Airtime submit — no PIN entered, no retry"
+                                    driver.log("SAFETY STOP (${flow.id}): $msg")
+                                    return@coroutineScope stopPurchaseAndRun(
+                                        purchaseIndex,
+                                        StopReason.UNKNOWN_SCREEN,
+                                        msg,
+                                        resultScreen.messageText,
+                                    )
+                                }
+
+                                is Classification.Unknown -> {
+                                    dismissQuietly()
+                                    val msg = "Stopped (UNKNOWN_SCREEN): response did not match any known success text — no retry"
+                                    driver.log("RUN STOPPED (${flow.id}): $msg\n${resultScreen.messageText}")
+                                    return@coroutineScope stopPurchaseAndRun(
+                                        purchaseIndex,
+                                        StopReason.UNKNOWN_SCREEN,
+                                        msg,
+                                        resultScreen.messageText,
+                                    )
+                                }
+                            }
+                        } else {
+                            // 3c. LIVE PURCHASE — Branch 2: PIN-BASED FLOWS (Telecel Cash / MTN MoMo)
+                            driver.setSmsListening(true)
+                            try {
+                                val pinPromptScreen: UssdScreen = if (paymentClassification is Classification.PinPrompt) {
+                                    paymentScreen
+                                } else {
+                                    val paymentLabel = network.paymentLabels[request.paymentMethod]
+                                    if (paymentLabel.isNullOrBlank()) {
+                                        dismissQuietly()
+                                        val msg =
+                                            "$prefix: expected PIN prompt or configured paymentLabel for '${request.paymentMethod}'"
+                                        driver.log("RUN STOPPED (${flow.id}): $msg\n${paymentScreen.messageText}")
+                                        return@coroutineScope stopPurchaseAndRun(
+                                            purchaseIndex,
+                                            StopReason.MENU_CHANGED,
+                                            msg,
+                                            paymentScreen.messageText,
+                                        )
+                                    }
+                                    if (!paymentScreen.hasInputField) {
+                                        dismissQuietly()
+                                        val msg = "$prefix: payment menu has no input field"
+                                        driver.log("RUN STOPPED (${flow.id}): $msg")
+                                        return@coroutineScope stopPurchaseAndRun(
+                                            purchaseIndex,
+                                            StopReason.MENU_CHANGED,
+                                            msg,
+                                            paymentScreen.messageText,
+                                        )
+                                    }
+                                    val paymentMatch = Matcher.match(parsedPayment, target = paymentLabel)
+                                    val paymentOption = when (paymentMatch) {
+                                        is MatchResult.MenuChanged -> {
+                                            dismissQuietly()
+                                            val msg =
+                                                "$prefix: MENU_CHANGED (${paymentMatch.reason}) matching payment '$paymentLabel'"
+                                            driver.log("RUN STOPPED (${flow.id}): $msg\n${paymentMatch.rawScreen}")
+                                            return@coroutineScope stopPurchaseAndRun(
+                                                purchaseIndex,
+                                                StopReason.MENU_CHANGED,
+                                                msg,
+                                                paymentMatch.rawScreen,
+                                            )
+                                        }
+                                        is MatchResult.Matched -> paymentMatch.option
+                                    }
+
+                                    driver.log(
+                                        "RUN AT_PAYMENT (${flow.id} #$purchaseIndex): selecting '${paymentOption.label}' " +
+                                            "(option '${paymentOption.number}') to open PIN prompt"
+                                    )
+                                    if (replySettleMs > 0) delay(replySettleMs)
+                                    drainScreenAndDropEvents(inbox)
+
+                                    if (!driver.reply(paymentOption.number)) {
+                                        dismissQuietly()
+                                        val msg = "$prefix: failed to select payment '${paymentOption.label}'"
+                                        driver.log("RUN STOPPED (${flow.id}): $msg")
+                                        return@coroutineScope stopPurchaseAndRun(
+                                            purchaseIndex,
+                                            StopReason.SESSION_DROPPED,
+                                            msg,
+                                            paymentScreen.messageText,
+                                        )
+                                    }
+
+                                    val nextAfterPayChoice = when (
+                                        val w = waitForNextUssdScreen(inbox, paymentScreen.messageText, screenTimeoutMs, flow.title)
+                                    ) {
+                                        is WaitOutcome.TimedOut -> {
+                                            dismissQuietly()
+                                            val msg = "$prefix: timed out waiting for PIN prompt"
+                                            driver.log("RUN STOPPED (${flow.id}): $msg")
+                                            return@coroutineScope stopPurchaseAndRun(purchaseIndex, StopReason.TIMEOUT, msg)
+                                        }
+                                        is WaitOutcome.SessionDropped -> {
+                                            dismissQuietly()
+                                            val msg = "$prefix: USSD session dropped before PIN prompt (${w.detail})"
+                                            driver.log("RUN STOPPED (${flow.id}): $msg")
+                                            return@coroutineScope stopPurchaseAndRun(purchaseIndex, StopReason.SESSION_DROPPED, msg)
+                                        }
+                                        is WaitOutcome.Received -> w.screen
+                                    }
+
+                                    logParsedScreen(++screenCounter, flow, nextAfterPayChoice)
+                                    when (val c = ResultClassifier.classify(nextAfterPayChoice.messageText, network.patterns)) {
+                                        is Classification.Failure -> {
+                                            dismissQuietly()
+                                            val reason = if (c.isInsufficientBalance) {
+                                                StopReason.INSUFFICIENT_BALANCE
+                                            } else {
+                                                StopReason.REQUEST_FAILED
+                                            }
+                                            val msg = "$prefix: failed ('${c.matchedPattern}')"
+                                            return@coroutineScope stopPurchaseAndRun(
+                                                purchaseIndex,
+                                                reason,
+                                                msg,
+                                                nextAfterPayChoice.messageText,
+                                            )
+                                        }
+                                        is Classification.PinPrompt -> nextAfterPayChoice
+                                        else -> {
+                                            dismissQuietly()
+                                            val msg = "$prefix: expected PIN prompt after selecting '${paymentOption.label}', got unknown screen"
+                                            driver.log("RUN STOPPED (${flow.id}): $msg\n${nextAfterPayChoice.messageText}")
+                                            return@coroutineScope stopPurchaseAndRun(
+                                                purchaseIndex,
+                                                StopReason.UNKNOWN_SCREEN,
+                                                msg,
+                                                nextAfterPayChoice.messageText,
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // --- HALT_FOR_PIN (Section 9 & 10: NEVER type, store, or log PIN) ---
                                 driver.log(
-                                    "PURCHASE CONFIRMED ($confirmedCount of $targetCount, matched '${classification.matchedPattern}'):\n" +
-                                        resultScreen.messageText
+                                    "HALT_FOR_PIN (${flow.id} #$purchaseIndex): waiting for owner to type PIN " +
+                                        "in system USSD dialog (RK Buy never reads or types PIN)"
                                 )
-                                dismissQuietly()
                                 emitState(
                                     baseSnapshot(
-                                        isRunning = confirmedCount < targetCount,
-                                        phase = RunPhase.SUCCESS,
+                                        isRunning = true,
+                                        phase = RunPhase.HALT_FOR_PIN,
                                         confirmed = confirmedCount,
-                                        statusMessage = "$confirmedCount of $targetCount confirmed",
-                                        rawFinalText = resultScreen.messageText,
+                                        statusMessage = "$prefix: Enter your PIN in the phone's USSD dialog now",
+                                        rawFinalText = pinPromptScreen.messageText,
                                     )
                                 )
-                                if (confirmedCount < targetCount) {
-                                    driver.log("RUN COOLDOWN (${flow.id}): waiting ${cooldownMs} ms before purchase ${purchaseIndex + 1}...")
-                                    if (cooldownMs > 0) delay(cooldownMs)
+                                driver.onPinNeeded(flow.title, purchaseIndex, targetCount)
+
+                                val pinWaitResult = awaitOwnerPinSubmission(
+                                    inbox = inbox,
+                                    pinPromptText = pinPromptScreen.messageText,
+                                )
+                                driver.onPinPromptCleared()
+
+                                val initialPostPinEvent = when (pinWaitResult) {
+                                    is PinSubmissionOutcome.TimedOutWithoutSubmission -> {
+                                        dismissQuietly()
+                                        val msg = "$prefix: timed out waiting for PIN entry (no PIN submitted)"
+                                        driver.log("RUN STOPPED (${flow.id}): $msg")
+                                        return@coroutineScope stopPurchaseAndRun(
+                                            purchaseIndex,
+                                            StopReason.TIMEOUT,
+                                            msg,
+                                            pinPromptScreen.messageText,
+                                        )
+                                    }
+                                    is PinSubmissionOutcome.Submitted -> pinWaitResult.firstPostPinEvent
                                 }
-                            }
 
-                            is Classification.Failure -> {
-                                dismissQuietly()
-                                val reason = if (classification.isInsufficientBalance) {
-                                    StopReason.INSUFFICIENT_BALANCE
-                                } else {
-                                    StopReason.REQUEST_FAILED
+                                // Once PIN dialog advances/closes, the payment may have been charged!
+                                purchaseSubmittedOrPinEntered = true
+
+                                val smsWaitSec = request.smsConfirmationTimeoutSeconds.coerceIn(
+                                    SettingsStore.MIN_SMS_TIMEOUT_SECONDS,
+                                    SettingsStore.MAX_SMS_TIMEOUT_SECONDS,
+                                )
+                                val effectiveSmsTimeoutMs = smsConfirmationTimeoutOverrideMs ?: (smsWaitSec * 1_000L)
+                                emitState(
+                                    baseSnapshot(
+                                        isRunning = true,
+                                        phase = RunPhase.WAIT_RESULT,
+                                        confirmed = confirmedCount,
+                                        statusMessage = "$prefix: waiting for confirmation SMS / USSD (up to ${smsWaitSec} s)...",
+                                    )
+                                )
+
+                                val pinConfirmOutcome = awaitPinFlowConfirmation(
+                                    flow = flow,
+                                    network = network,
+                                    inbox = inbox,
+                                    pinPromptText = pinPromptScreen.messageText,
+                                    initialEvent = initialPostPinEvent,
+                                    timeoutMs = effectiveSmsTimeoutMs,
+                                    nextScreenNumber = { ++screenCounter },
+                                )
+
+                                when (pinConfirmOutcome) {
+                                    is PinConfirmationOutcome.Confirmed -> {
+                                        confirmedCount++
+                                        purchaseSubmittedOrPinEntered = false
+                                        currentAttemptRecorded = true
+                                        recordConfirmedPurchase(
+                                            runId = activeRunId,
+                                            attemptIndex = purchaseIndex,
+                                            bundleLabel = request.effectiveBundleLabel,
+                                            unitPrice = unitPrice,
+                                            paymentMethod = request.paymentMethod,
+                                            rawText = pinConfirmOutcome.rawConfirmationText,
+                                        )
+                                        driver.log(
+                                            "PURCHASE CONFIRMED ($confirmedCount of $targetCount, matched '${pinConfirmOutcome.matchedPattern}'):\n" +
+                                                pinConfirmOutcome.rawConfirmationText
+                                        )
+                                        dismissQuietly()
+                                        emitState(
+                                            baseSnapshot(
+                                                isRunning = confirmedCount < targetCount,
+                                                phase = RunPhase.SUCCESS,
+                                                confirmed = confirmedCount,
+                                                statusMessage = "$confirmedCount of $targetCount confirmed",
+                                                rawFinalText = pinConfirmOutcome.rawConfirmationText,
+                                            )
+                                        )
+                                        if (confirmedCount < targetCount && cooldownMs > 0) {
+                                            driver.log("RUN COOLDOWN (${flow.id}): waiting ${cooldownMs} ms before purchase ${purchaseIndex + 1}...")
+                                            delay(cooldownMs)
+                                        }
+                                    }
+
+                                    is PinConfirmationOutcome.Failed -> {
+                                        dismissQuietly()
+                                        val msg =
+                                            "Stopped (${pinConfirmOutcome.stopReason}): matched '${pinConfirmOutcome.matchedPattern}' — no retry"
+                                        driver.log("RUN STOPPED (${flow.id}): $msg\n${pinConfirmOutcome.rawText}")
+                                        return@coroutineScope stopPurchaseAndRun(
+                                            purchaseIndex,
+                                            pinConfirmOutcome.stopReason,
+                                            msg,
+                                            pinConfirmOutcome.rawText,
+                                        )
+                                    }
+
+                                    is PinConfirmationOutcome.Unconfirmed -> {
+                                        dismissQuietly()
+                                        driver.log(
+                                            "RUN UNCONFIRMED (${flow.id} #$purchaseIndex): no positive confirmation " +
+                                                "received within ${smsWaitSec} s. Latest text: " +
+                                                (pinConfirmOutcome.latestObservedText ?: "(none)")
+                                        )
+                                        return@coroutineScope stopPurchaseAndRun(
+                                            purchaseIndex,
+                                            StopReason.UNCONFIRMED,
+                                            UNCONFIRMED_WARNING_MESSAGE,
+                                            pinConfirmOutcome.latestObservedText,
+                                        )
+                                    }
                                 }
-                                val msg = "Stopped ($reason): matched '${classification.matchedPattern}' — no retry"
-                                driver.log("RUN STOPPED (${flow.id}): $msg\n${resultScreen.messageText}")
-                                return@coroutineScope emitState(
-                                    baseSnapshot(
-                                        isRunning = false,
-                                        phase = RunPhase.STOPPED,
-                                        confirmed = confirmedCount,
-                                        statusMessage = msg,
-                                        stopReason = reason,
-                                        rawFinalText = resultScreen.messageText,
-                                    )
-                                )
-                            }
-
-                            is Classification.PinPrompt -> {
-                                dismissQuietly()
-                                val msg = "Safety stop: PIN prompt appeared after Airtime submit — no PIN entered, no retry"
-                                driver.log("SAFETY STOP (${flow.id}): $msg")
-                                return@coroutineScope emitState(
-                                    baseSnapshot(
-                                        isRunning = false,
-                                        phase = RunPhase.STOPPED,
-                                        confirmed = confirmedCount,
-                                        statusMessage = msg,
-                                        stopReason = StopReason.UNKNOWN_SCREEN,
-                                        rawFinalText = resultScreen.messageText,
-                                    )
-                                )
-                            }
-
-                            is Classification.Unknown -> {
-                                dismissQuietly()
-                                val msg = "Stopped (UNKNOWN_SCREEN): response did not match any known success text — no retry"
-                                driver.log("RUN STOPPED (${flow.id}): $msg\n${resultScreen.messageText}")
-                                return@coroutineScope emitState(
-                                    baseSnapshot(
-                                        isRunning = false,
-                                        phase = RunPhase.STOPPED,
-                                        confirmed = confirmedCount,
-                                        statusMessage = msg,
-                                        stopReason = StopReason.UNKNOWN_SCREEN,
-                                        rawFinalText = resultScreen.messageText,
-                                    )
-                                )
+                            } finally {
+                                driver.setSmsListening(false)
+                                driver.onPinPromptCleared()
                             }
                         }
                     }
 
-                    // All targetCount purchases confirmed!
+                    // All targetCount live purchases confirmed!
+                    val finalRaw = _snapshot.value.rawFinalText
+                    activeRunId?.let { id ->
+                        historyRecorder?.finishRun(
+                            runId = id,
+                            finishedAtMillis = clockMillis(),
+                            confirmedCount = confirmedCount,
+                            outcome = RunOutcome.CONFIRMED,
+                            stopReason = null,
+                            rawFinalText = finalRaw,
+                        )
+                    }
                     val doneMsg = "Complete: $confirmedCount of $targetCount confirmed"
                     driver.log("RUN DONE (${flow.id}): $doneMsg")
                     emitState(
@@ -705,19 +1047,55 @@ class RunEngine(
                             phase = RunPhase.DONE,
                             confirmed = confirmedCount,
                             statusMessage = doneMsg,
-                            rawFinalText = _snapshot.value.rawFinalText,
+                            rawFinalText = finalRaw,
                         )
                     )
                 } finally {
+                    driver.setSmsListening(false)
+                    driver.onPinPromptCleared()
                     screenJob.cancel()
+                    smsJob.cancel()
                     dropJob.cancel()
                 }
             }
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
+                driver.setSmsListening(false)
+                driver.onPinPromptCleared()
                 dismissQuietly()
-                val msg = "Stopped by owner ($confirmedCount of $targetCount confirmed)"
+                val wasInFlightAfterSubmit = purchaseSubmittedOrPinEntered && !currentAttemptRecorded
+                val baseMsg = "Stopped by owner ($confirmedCount of $targetCount confirmed)"
+                val msg = if (wasInFlightAfterSubmit) {
+                    "$baseMsg — $UNCONFIRMED_WARNING_MESSAGE"
+                } else {
+                    baseMsg
+                }
                 driver.log("RUN USER_STOPPED (${flow.id}): $msg")
+                val cancelOutcome = when {
+                    wasInFlightAfterSubmit -> RunOutcome.UNCONFIRMED
+                    request.dryRun -> RunOutcome.DRY_RUN
+                    else -> RunOutcome.FAILED
+                }
+                if (!currentAttemptRecorded) {
+                    recordAttemptAndFinishRun(
+                        attemptIndex = currentPurchaseIndex,
+                        attemptOutcome = cancelOutcome,
+                        runOutcome = cancelOutcome,
+                        stopReason = StopReason.USER_STOPPED,
+                        rawText = _snapshot.value.rawFinalText,
+                    )
+                } else {
+                    activeRunId?.let { id ->
+                        historyRecorder?.finishRun(
+                            runId = id,
+                            finishedAtMillis = clockMillis(),
+                            confirmedCount = confirmedCount,
+                            outcome = cancelOutcome,
+                            stopReason = StopReason.USER_STOPPED.name,
+                            rawFinalText = _snapshot.value.rawFinalText,
+                        )
+                    }
+                }
                 emitState(
                     baseSnapshot(
                         isRunning = false,
@@ -733,8 +1111,229 @@ class RunEngine(
         }
     }
 
+    private suspend fun recordConfirmedPurchase(
+        runId: Long?,
+        attemptIndex: Int,
+        bundleLabel: String,
+        unitPrice: Double?,
+        paymentMethod: String,
+        rawText: String,
+    ) {
+        if (runId == null || historyRecorder == null) return
+        historyRecorder.recordPurchase(
+            PurchaseEntity(
+                runId = runId,
+                index = attemptIndex,
+                timestampMillis = clockMillis(),
+                bundleLabel = bundleLabel,
+                price = unitPrice,
+                paymentMethod = paymentMethod,
+                outcome = RunOutcome.CONFIRMED,
+                stopReason = null,
+                rawFinalText = rawText,
+            )
+        )
+    }
+
+    /**
+     * Waits up to [pinEntryTimeoutMs] while the owner enters their PIN in the system USSD dialog.
+     * Never calls `driver.reply()` and never inspects editable input nodes.
+     */
+    private suspend fun awaitOwnerPinSubmission(
+        inbox: Channel<IncomingEvent>,
+        pinPromptText: String,
+    ): PinSubmissionOutcome {
+        val pinTrimmed = pinPromptText.trim()
+        val result = withTimeoutOrNull(pinEntryTimeoutMs) {
+            var consecutiveClosedPolls = 0
+            while (true) {
+                val event = if (pinDialogPollMs > 0L) {
+                    withTimeoutOrNull(pinDialogPollMs) { inbox.receive() }
+                } else {
+                    inbox.receive()
+                }
+
+                if (event == null) {
+                    // Require two consecutive closed-window polls so a single IME animation frame
+                    // never prematurely exits HALT_FOR_PIN while the owner is typing.
+                    if (!driver.isDialogOpen()) {
+                        consecutiveClosedPolls++
+                        if (consecutiveClosedPolls >= 2) {
+                            driver.log("HALT_FOR_PIN: PIN dialog closed; transitioning to WAIT_RESULT")
+                            return@withTimeoutOrNull PinSubmissionOutcome.Submitted(null)
+                        }
+                    } else {
+                        consecutiveClosedPolls = 0
+                    }
+                    continue
+                }
+                consecutiveClosedPolls = 0
+
+                when (event) {
+                    is IncomingEvent.Dropped -> {
+                        driver.log("HALT_FOR_PIN: PIN dialog ended (${event.reason}); transitioning to WAIT_RESULT")
+                        return@withTimeoutOrNull PinSubmissionOutcome.Submitted(null)
+                    }
+                    is IncomingEvent.Sms -> {
+                        driver.log("HALT_FOR_PIN: SMS arrived; transitioning to WAIT_RESULT")
+                        return@withTimeoutOrNull PinSubmissionOutcome.Submitted(event)
+                    }
+                    is IncomingEvent.Screen -> {
+                        val s = event.screen
+                        if (s.isProgress) {
+                            driver.log("HALT_FOR_PIN: USSD progress dialog seen (owner submitted PIN)")
+                            return@withTimeoutOrNull PinSubmissionOutcome.Submitted(null)
+                        }
+                        if (s.messageText.trim() != pinTrimmed) {
+                            driver.log("HALT_FOR_PIN: post-PIN USSD screen arrived; transitioning to WAIT_RESULT")
+                            return@withTimeoutOrNull PinSubmissionOutcome.Submitted(event)
+                        }
+                    }
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            PinSubmissionOutcome.TimedOutWithoutSubmission
+        }
+        return result ?: PinSubmissionOutcome.TimedOutWithoutSubmission
+    }
+
+    /**
+     * Listens concurrently to USSD screens AND [IncomingEvent.Sms] for up to [timeoutMs] after
+     * the owner submits their PIN.
+     *
+     * Section 9 rule: interim USSD messages such as `"your request will be processed shortly"` are
+     * dismissed and NOT counted as success; only a positive `patterns.success` match counts!
+     */
+    private suspend fun awaitPinFlowConfirmation(
+        flow: FlowDefinition,
+        network: NetworkCatalog,
+        inbox: Channel<IncomingEvent>,
+        pinPromptText: String,
+        initialEvent: IncomingEvent?,
+        timeoutMs: Long,
+        nextScreenNumber: () -> Int,
+    ): PinConfirmationOutcome {
+        val pinTrimmed = pinPromptText.trim()
+        var pendingFirst: IncomingEvent? = initialEvent
+        var latestObservedText: String? = null
+
+        val outcome = withTimeoutOrNull(timeoutMs) {
+            while (true) {
+                val event = if (pendingFirst != null) {
+                    val e = pendingFirst!!
+                    pendingFirst = null
+                    e
+                } else {
+                    inbox.receive()
+                }
+
+                when (event) {
+                    is IncomingEvent.Dropped -> {
+                        // Expected for PIN flows: USSD closes while carrier sends confirmation SMS.
+                        driver.log("WAIT_RESULT (${flow.id}): USSD dialog closed; continuing to wait for confirmation SMS...")
+                    }
+
+                    is IncomingEvent.Screen -> {
+                        val screen = event.screen
+                        if (screen.isProgress) {
+                            val firstLine = screen.messageText.lineSequence().firstOrNull().orEmpty()
+                            driver.log("WAIT_RESULT (${flow.id}): loading dialog ('$firstLine'), waiting...")
+                            continue
+                        }
+                        if (screen.messageText.trim() == pinTrimmed) {
+                            continue
+                        }
+                        logParsedScreen(nextScreenNumber(), flow, screen)
+
+                        when (val c = ResultClassifier.classify(screen.messageText, network.patterns)) {
+                            is Classification.Success -> {
+                                return@withTimeoutOrNull PinConfirmationOutcome.Confirmed(
+                                    matchedPattern = c.matchedPattern,
+                                    rawConfirmationText = screen.messageText,
+                                )
+                            }
+                            is Classification.Failure -> {
+                                val reason = if (c.isInsufficientBalance) {
+                                    StopReason.INSUFFICIENT_BALANCE
+                                } else {
+                                    StopReason.REQUEST_FAILED
+                                }
+                                return@withTimeoutOrNull PinConfirmationOutcome.Failed(
+                                    stopReason = reason,
+                                    matchedPattern = c.matchedPattern,
+                                    rawText = screen.messageText,
+                                )
+                            }
+                            is Classification.PinPrompt -> {
+                                return@withTimeoutOrNull PinConfirmationOutcome.Failed(
+                                    stopReason = StopReason.REQUEST_FAILED,
+                                    matchedPattern = c.matchedPattern,
+                                    rawText = screen.messageText,
+                                )
+                            }
+                            is Classification.Unknown -> {
+                                latestObservedText = screen.messageText
+                                driver.log(
+                                    "WAIT_RESULT (${flow.id}): interim USSD screen (not a confirmation; " +
+                                        "continuing to wait for SMS):\n${screen.messageText}"
+                                )
+                                if (!screen.hasInputField) {
+                                    dismissQuietly()
+                                }
+                            }
+                        }
+                    }
+
+                    is IncomingEvent.Sms -> {
+                        val sms = event.sms
+                        when (val c = ResultClassifier.classify(sms.body, network.patterns)) {
+                            is Classification.Success -> {
+                                driver.log(
+                                    "WAIT_RESULT (${flow.id}): SMS confirmation matched '${c.matchedPattern}' " +
+                                        "(from=${sms.sender}):\n${sms.body}"
+                                )
+                                return@withTimeoutOrNull PinConfirmationOutcome.Confirmed(
+                                    matchedPattern = c.matchedPattern,
+                                    rawConfirmationText = sms.body,
+                                )
+                            }
+                            is Classification.Failure -> {
+                                val reason = if (c.isInsufficientBalance) {
+                                    StopReason.INSUFFICIENT_BALANCE
+                                } else {
+                                    StopReason.REQUEST_FAILED
+                                }
+                                driver.log(
+                                    "WAIT_RESULT (${flow.id}): SMS failure matched '${c.matchedPattern}' " +
+                                        "(from=${sms.sender}):\n${sms.body}"
+                                )
+                                return@withTimeoutOrNull PinConfirmationOutcome.Failed(
+                                    stopReason = reason,
+                                    matchedPattern = c.matchedPattern,
+                                    rawText = sms.body,
+                                )
+                            }
+                            is Classification.Unknown, is Classification.PinPrompt -> {
+                                latestObservedText = sms.body
+                                driver.log(
+                                    "WAIT_RESULT (${flow.id}): SMS from '${sms.sender}' did not match known " +
+                                        "success/failure patterns; continuing to wait:\n${sms.body}"
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            PinConfirmationOutcome.Unconfirmed(latestObservedText)
+        }
+
+        return outcome ?: PinConfirmationOutcome.Unconfirmed(latestObservedText)
+    }
+
     private suspend fun navigateMenuStep(
         request: RunRequest,
+        purchaseIndex: Int,
         inbox: Channel<IncomingEvent>,
         confirmedCount: Int,
         stepDesc: String,
@@ -746,6 +1345,7 @@ class RunEngine(
         nextScreenNumber: () -> Int,
         emitState: (RunSnapshot) -> RunSnapshot,
         buildSnap: (Boolean, RunPhase, Int, String, StopReason?, String?, List<MenuOption>) -> RunSnapshot,
+        stopAndRecord: suspend (Int, StopReason, String, String?, List<MenuOption>) -> RunSnapshot,
     ): StepOutcome {
         val flow = request.flow
         val network = request.network
@@ -765,13 +1365,13 @@ class RunEngine(
                 )
             )
 
-            val screen = when (val w = waitForNextScreen(inbox, lastRaw, screenTimeoutMs, flow.title)) {
+            val screen = when (val w = waitForNextUssdScreen(inbox, lastRaw, screenTimeoutMs, flow.title)) {
                 is WaitOutcome.TimedOut -> {
                     dismissQuietly()
                     val msg = "$stepDesc: timed out waiting for USSD menu"
                     driver.log("RUN STOPPED (${flow.id}): $msg")
                     return StepOutcome.Stopped(
-                        emitState(buildSnap(false, RunPhase.STOPPED, confirmedCount, msg, StopReason.TIMEOUT, null, emptyList()))
+                        stopAndRecord(purchaseIndex, StopReason.TIMEOUT, msg, null, emptyList())
                     )
                 }
                 is WaitOutcome.SessionDropped -> {
@@ -779,7 +1379,7 @@ class RunEngine(
                     val msg = "$stepDesc: USSD session dropped (${w.detail})"
                     driver.log("RUN STOPPED (${flow.id}): $msg")
                     return StepOutcome.Stopped(
-                        emitState(buildSnap(false, RunPhase.STOPPED, confirmedCount, msg, StopReason.SESSION_DROPPED, null, emptyList()))
+                        stopAndRecord(purchaseIndex, StopReason.SESSION_DROPPED, msg, null, emptyList())
                     )
                 }
                 is WaitOutcome.Received -> w.screen
@@ -787,15 +1387,14 @@ class RunEngine(
 
             val parsed = logParsedScreen(nextScreenNumber(), flow, screen)
 
-            checkPreSubmitClassifier(
+            checkPrePaymentClassifier(
+                purchaseIndex = purchaseIndex,
                 network = network,
                 flow = flow,
                 screen = screen,
-                confirmedCount = confirmedCount,
-                buildSnap = { running, phase, conf, msg, stop, raw ->
-                    buildSnap(running, phase, conf, msg, stop, raw, emptyList())
+                stopAndRecord = { idx, reason, msg, raw ->
+                    stopAndRecord(idx, reason, msg, raw, emptyList())
                 },
-                emitState = emitState,
             )?.let { return StepOutcome.Stopped(it) }
 
             if (!screen.hasInputField) {
@@ -803,16 +1402,12 @@ class RunEngine(
                 val msg = "$stepDesc: USSD dialog has no input field"
                 driver.log("RUN STOPPED (${flow.id}): $msg")
                 return StepOutcome.Stopped(
-                    emitState(
-                        buildSnap(
-                            false,
-                            RunPhase.STOPPED,
-                            confirmedCount,
-                            msg,
-                            StopReason.UNKNOWN_SCREEN,
-                            screen.messageText,
-                            emptyList(),
-                        )
+                    stopAndRecord(
+                        purchaseIndex,
+                        StopReason.UNKNOWN_SCREEN,
+                        msg,
+                        screen.messageText,
+                        emptyList(),
                     )
                 )
             }
@@ -855,23 +1450,19 @@ class RunEngine(
                         )
                     )
                     if (replySettleMs > 0) delay(replySettleMs)
-                    while (inbox.tryReceive().isSuccess) {}
+                    drainScreenAndDropEvents(inbox)
 
                     if (!driver.reply(opt.number)) {
                         dismissQuietly()
                         val msg = "$stepDesc: failed to reply '${opt.number}'"
                         driver.log("RUN STOPPED (${flow.id}): $msg")
                         return StepOutcome.Stopped(
-                            emitState(
-                                buildSnap(
-                                    false,
-                                    RunPhase.STOPPED,
-                                    confirmedCount,
-                                    msg,
-                                    StopReason.SESSION_DROPPED,
-                                    screen.messageText,
-                                    emptyList(),
-                                )
+                            stopAndRecord(
+                                purchaseIndex,
+                                StopReason.SESSION_DROPPED,
+                                msg,
+                                screen.messageText,
+                                emptyList(),
                             )
                         )
                     }
@@ -879,7 +1470,6 @@ class RunEngine(
                 }
 
                 is MatchResult.MenuChanged -> {
-                    // Bounded forward pagination (Section 8)
                     val canPage = matchResult.reason == FailureReason.NO_MATCH &&
                         matchResult.nextPageReply != null &&
                         forwardPagesUsed < maxForwardPages
@@ -903,23 +1493,19 @@ class RunEngine(
                             )
                         )
                         if (replySettleMs > 0) delay(replySettleMs)
-                        while (inbox.tryReceive().isSuccess) {}
+                        drainScreenAndDropEvents(inbox)
 
                         if (!driver.reply(pageToken)) {
                             dismissQuietly()
                             val msg = "$stepDesc: pagination reply('$pageToken') failed"
                             driver.log("RUN STOPPED (${flow.id}): $msg")
                             return StepOutcome.Stopped(
-                                emitState(
-                                    buildSnap(
-                                        false,
-                                        RunPhase.STOPPED,
-                                        confirmedCount,
-                                        msg,
-                                        StopReason.SESSION_DROPPED,
-                                        screen.messageText,
-                                        emptyList(),
-                                    )
+                                stopAndRecord(
+                                    purchaseIndex,
+                                    StopReason.SESSION_DROPPED,
+                                    msg,
+                                    screen.messageText,
+                                    emptyList(),
                                 )
                             )
                         }
@@ -927,8 +1513,6 @@ class RunEngine(
                         continue
                     }
 
-                    // M4M interactive offer discovery: when multiple offers match include/exclude
-                    // and no specific offer label was chosen yet, surface them to the UI!
                     if (allowInteractiveOfferDiscovery &&
                         matchResult.reason == FailureReason.MULTIPLE_MATCHES &&
                         matchResult.matches.isNotEmpty()
@@ -943,16 +1527,12 @@ class RunEngine(
                                 "  raw screen:\n${matchResult.rawScreen}"
                         )
                         return StepOutcome.Stopped(
-                            emitState(
-                                buildSnap(
-                                    false,
-                                    RunPhase.STOPPED,
-                                    confirmedCount,
-                                    msg,
-                                    StopReason.MENU_CHANGED,
-                                    matchResult.rawScreen,
-                                    matchResult.matches,
-                                )
+                            stopAndRecord(
+                                purchaseIndex,
+                                StopReason.MENU_CHANGED,
+                                msg,
+                                matchResult.rawScreen,
+                                matchResult.matches,
                             )
                         )
                     }
@@ -967,16 +1547,12 @@ class RunEngine(
                     val msg = "MENU_CHANGED (${matchResult.reason}) on $stepDesc$pageNote; candidates=[$candidates]"
                     driver.log("RUN STOPPED (${flow.id}): $msg\n${matchResult.rawScreen}")
                     return StepOutcome.Stopped(
-                        emitState(
-                            buildSnap(
-                                false,
-                                RunPhase.STOPPED,
-                                confirmedCount,
-                                msg,
-                                StopReason.MENU_CHANGED,
-                                matchResult.rawScreen,
-                                emptyList(),
-                            )
+                        stopAndRecord(
+                            purchaseIndex,
+                            StopReason.MENU_CHANGED,
+                            msg,
+                            matchResult.rawScreen,
+                            emptyList(),
                         )
                     )
                 }
@@ -984,30 +1560,39 @@ class RunEngine(
         }
     }
 
-    private suspend fun checkPreSubmitClassifier(
+    private suspend fun checkPrePaymentClassifier(
+        purchaseIndex: Int,
         network: NetworkCatalog,
         flow: FlowDefinition,
         screen: UssdScreen,
-        confirmedCount: Int,
-        buildSnap: (Boolean, RunPhase, Int, String, StopReason?, String?) -> RunSnapshot,
-        emitState: (RunSnapshot) -> RunSnapshot,
+        stopAndRecord: suspend (Int, StopReason, String, String?) -> RunSnapshot,
     ): RunSnapshot? {
         return when (val c = ResultClassifier.classify(screen.messageText, network.patterns)) {
             is Classification.PinPrompt -> {
                 dismissQuietly()
-                val msg = "Safety stop: PIN prompt detected — stopped immediately without typing"
+                val msg = "Safety stop: unexpected PIN prompt during menu navigation — stopped without typing"
                 driver.log("SAFETY STOP (${flow.id}): $msg\n${screen.messageText}")
-                emitState(buildSnap(false, RunPhase.STOPPED, confirmedCount, msg, StopReason.UNKNOWN_SCREEN, screen.messageText))
+                stopAndRecord(purchaseIndex, StopReason.UNKNOWN_SCREEN, msg, screen.messageText)
             }
             is Classification.Failure -> {
                 dismissQuietly()
                 val reason = if (c.isInsufficientBalance) StopReason.INSUFFICIENT_BALANCE else StopReason.REQUEST_FAILED
                 val msg = "Stopped ($reason): matched '${c.matchedPattern}'"
                 driver.log("RUN STOPPED (${flow.id}): $msg\n${screen.messageText}")
-                emitState(buildSnap(false, RunPhase.STOPPED, confirmedCount, msg, reason, screen.messageText))
+                stopAndRecord(purchaseIndex, reason, msg, screen.messageText)
             }
             is Classification.Success, is Classification.Unknown -> null
         }
+    }
+
+    /** Drains stale Screen/Dropped events before sending a new reply, while preserving any buffered SMS. */
+    private fun drainScreenAndDropEvents(inbox: Channel<IncomingEvent>) {
+        val preservedSms = mutableListOf<IncomingEvent.Sms>()
+        while (true) {
+            val item = inbox.tryReceive().getOrNull() ?: break
+            if (item is IncomingEvent.Sms) preservedSms.add(item)
+        }
+        preservedSms.forEach { inbox.trySend(it) }
     }
 
     private fun logParsedScreen(
@@ -1032,7 +1617,7 @@ class RunEngine(
         return parsed
     }
 
-    private suspend fun waitForNextScreen(
+    private suspend fun waitForNextUssdScreen(
         inbox: Channel<IncomingEvent>,
         previousRawScreen: String?,
         timeoutMs: Long,
@@ -1043,6 +1628,10 @@ class RunEngine(
             while (true) {
                 when (val event = inbox.receive()) {
                     is IncomingEvent.Dropped -> return@withTimeoutOrNull WaitOutcome.SessionDropped(event.reason)
+                    is IncomingEvent.Sms -> {
+                        // Ignore SMS events while navigating USSD menus prior to HALT_FOR_PIN / WAIT_RESULT.
+                        continue
+                    }
                     is IncomingEvent.Screen -> {
                         val screen = event.screen
                         if (screen.isProgress) {

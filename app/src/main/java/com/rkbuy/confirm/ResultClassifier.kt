@@ -34,6 +34,8 @@ sealed interface Classification {
  */
 object ResultClassifier {
 
+    private val PIN_WORD_REGEX = Regex("""\b(?:m|e)?pin\d*\b""", RegexOption.IGNORE_CASE)
+
     private val INSUFFICIENT_BALANCE_CUES = listOf(
         "not enough",
         "enough airtime",
@@ -52,7 +54,7 @@ object ResultClassifier {
         if (pinMatch != null) {
             return Classification.PinPrompt(pinMatch)
         }
-        if (text.contains("pin", ignoreCase = true)) {
+        if (PIN_WORD_REGEX.containsMatchIn(text)) {
             return Classification.PinPrompt("pin")
         }
 

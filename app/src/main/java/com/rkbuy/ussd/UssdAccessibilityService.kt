@@ -48,6 +48,7 @@ class UssdAccessibilityService : AccessibilityService() {
         private const val CONTENT_DEBOUNCE_MS = 180L
         private const val MAX_NODES = 400
         private const val MAX_DEPTH = 40
+        private val PIN_WORD_REGEX = Regex("""\b(?:m|e)?pin\d*\b""", RegexOption.IGNORE_CASE)
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -99,7 +100,7 @@ class UssdAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         _connected.value = true
-        AppLog.log("Accessibility service CONNECTED (Phase 4 driver, restricted to $TARGET_USSD_PACKAGE)")
+        AppLog.log("Accessibility service CONNECTED (USSD driver, restricted to $TARGET_USSD_PACKAGE)")
         try {
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
@@ -395,8 +396,8 @@ class UssdAccessibilityService : AccessibilityService() {
             AppLog.log("DRIVER reply('$text') -> false (could not read USSD dialog content)")
             return false
         }
-        if (parsed.allNonEditableText.contains("pin", ignoreCase = true) ||
-            parsed.screen.messageText.contains("pin", ignoreCase = true)
+        if (PIN_WORD_REGEX.containsMatchIn(parsed.allNonEditableText) ||
+            PIN_WORD_REGEX.containsMatchIn(parsed.screen.messageText)
         ) {
             AppLog.log("SAFETY BLOCK: reply() refused — PIN prompt detected on USSD screen -> false")
             return false

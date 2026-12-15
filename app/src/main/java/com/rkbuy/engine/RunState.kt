@@ -1,5 +1,6 @@
 package com.rkbuy.engine
 
+import com.rkbuy.data.SettingsStore
 import com.rkbuy.flow.BundleOption
 import com.rkbuy.flow.FlowDefinition
 import com.rkbuy.flow.MenuOption
@@ -15,7 +16,7 @@ enum class RunPhase(val plainLabel: String) {
     NAVIGATING("Selecting menu option"),
     AT_PAYMENT("At payment screen"),
     SUBMITTING("Submitting payment"),
-    HALT_FOR_PIN("Waiting for your PIN in USSD dialog"),
+    HALT_FOR_PIN("Enter your PIN in the phone's USSD dialog"),
     WAIT_RESULT("Waiting for purchase confirmation"),
     SUCCESS("Purchase confirmed"),
     DONE("Run complete"),
@@ -38,10 +39,6 @@ enum class StopReason {
 const val UNCONFIRMED_WARNING_MESSAGE =
     "No confirmation received. Check your SMS and balance before buying again."
 
-/** Exact Phase 4 message when a PIN-requiring payment method is chosen for a live run. */
-const val PHASE5_PIN_FLOW_MESSAGE =
-    "PIN payment flows (Telecel Cash / MoMo) will be enabled in Phase 5"
-
 /** Parameters for a single dry-run or live purchase loop. */
 data class RunRequest(
     val network: NetworkCatalog,
@@ -52,8 +49,9 @@ data class RunRequest(
     val amountInput: String? = null,
     val paymentMethod: String,
     val repeatCount: Int = 1,
-    val maxRepeatCap: Int = 5,
+    val maxRepeatCap: Int = SettingsStore.DEFAULT_MAX_REPEAT_CAP,
     val dryRun: Boolean = true,
+    val smsConfirmationTimeoutSeconds: Int = SettingsStore.DEFAULT_SMS_TIMEOUT_SECONDS,
 ) {
     val effectiveBundleLabel: String
         get() = when {
@@ -63,16 +61,19 @@ data class RunRequest(
             else -> flow.title
         }
 
+    fun computeUnitPrice(): Double? = computeUnitDecimal()?.toDouble()
+
     /** Computes total price across [repeatCount] purchases when unit price is known, else null. */
     fun computeTotalPrice(): Double? {
         val count = repeatCount.coerceAtLeast(1)
-        val unitDecimal: BigDecimal? = when {
-            selectedBundle != null -> BigDecimal.valueOf(selectedBundle.price)
-            flow.amountInput != null -> flow.amountInput.validate(amountInput)?.toBigDecimalOrNull()
-            !selectedOfferLabel.isNullOrBlank() -> extractPriceFromOfferLabel(selectedOfferLabel)
-            else -> null
-        }
-        return unitDecimal?.multiply(BigDecimal.valueOf(count.toLong()))?.toDouble()
+        return computeUnitDecimal()?.multiply(BigDecimal.valueOf(count.toLong()))?.toDouble()
+    }
+
+    private fun computeUnitDecimal(): BigDecimal? = when {
+        selectedBundle != null -> BigDecimal.valueOf(selectedBundle.price)
+        flow.amountInput != null -> flow.amountInput.validate(amountInput)?.toBigDecimalOrNull()
+        !selectedOfferLabel.isNullOrBlank() -> extractPriceFromOfferLabel(selectedOfferLabel)
+        else -> null
     }
 
     companion object {

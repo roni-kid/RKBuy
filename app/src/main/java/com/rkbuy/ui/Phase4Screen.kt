@@ -57,8 +57,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rkbuy.data.SettingsStore
 import com.rkbuy.data.SimRef
-import com.rkbuy.engine.PHASE5_PIN_FLOW_MESSAGE
-import com.rkbuy.engine.RunEngine
 import com.rkbuy.engine.RunPhase
 import com.rkbuy.engine.RunRequest
 import com.rkbuy.engine.RunService
@@ -78,6 +76,7 @@ data class SetupStatus(
     val accessibilityEnabled: Boolean,
     val callPhone: Boolean,
     val readPhoneState: Boolean,
+    val receiveSms: Boolean,
     /** null = not needed on this Android version */
     val postNotifications: Boolean?,
     val batteryUnrestricted: Boolean,
@@ -90,6 +89,7 @@ class Phase4Actions(
     val openBatterySettings: () -> Unit,
     val setDryRunEnabled: (Boolean) -> Unit,
     val setMaxRepeatCap: (Int) -> Unit,
+    val setSmsTimeoutSeconds: (Int) -> Unit,
     val assignSim: (NetworkCatalog, SimRef) -> Unit,
     val clearSim: (NetworkCatalog) -> Unit,
     val onOpenRealPurchaseSheet: (RunRequest) -> Unit,
@@ -126,6 +126,7 @@ fun Phase4Screen(
     mappingFlow: Flow<Map<String, SimRef>>,
     dryRunEnabledFlow: Flow<Boolean>,
     maxRepeatCapFlow: Flow<Int>,
+    smsTimeoutSecondsFlow: Flow<Int>,
     accessibilityConnected: StateFlow<Boolean>,
     runSnapshotFlow: StateFlow<RunSnapshot>,
     discoveredOffersFlow: StateFlow<Map<String, List<MenuOption>>>,
@@ -139,6 +140,7 @@ fun Phase4Screen(
     val mapping by mappingFlow.collectAsState(initial = emptyMap())
     val dryRunEnabled by dryRunEnabledFlow.collectAsState(initial = SettingsStore.DEFAULT_DRY_RUN_ENABLED)
     val maxRepeatCap by maxRepeatCapFlow.collectAsState(initial = SettingsStore.DEFAULT_MAX_REPEAT_CAP)
+    val smsTimeoutSeconds by smsTimeoutSecondsFlow.collectAsState(initial = SettingsStore.DEFAULT_SMS_TIMEOUT_SECONDS)
     val entries by logEntries.collectAsState()
 
     val currentStatus = remember(refreshTick, connected) { status() }
@@ -157,7 +159,7 @@ fun Phase4Screen(
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 Text(
-                    "RK Buy - Phase 4 Run Engine",
+                    "RK Buy - Phase 5 & 7 Engine",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                 )
@@ -171,6 +173,7 @@ fun Phase4Screen(
                 RunSettingsCard(
                     dryRunEnabled = dryRunEnabled,
                     maxRepeatCap = maxRepeatCap,
+                    smsTimeoutSeconds = smsTimeoutSeconds,
                     running = snapshot.isRunning,
                     actions = actions,
                 )
@@ -195,6 +198,7 @@ fun Phase4Screen(
                         connected = connected,
                         dryRunEnabled = dryRunEnabled,
                         maxRepeatCap = maxRepeatCap,
+                        smsTimeoutSeconds = smsTimeoutSeconds,
                         running = snapshot.isRunning,
                         discoveredOffersByFlow = discoveredOffersByFlow,
                         onRequestStart = { request, sim, simDisplay ->
@@ -328,6 +332,21 @@ private fun RunStatusCard(snapshot: RunSnapshot, actions: Phase4Actions) {
                 fontWeight = FontWeight.SemiBold,
             )
 
+            if (snapshot.phase == RunPhase.HALT_FOR_PIN) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFFCDD2)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "🔑 PIN NEEDED: Enter your PIN in the phone's USSD dialog now and tap Send. RK Buy never reads, types, or stores your PIN.",
+                        color = Color(0xFF7F0000),
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+            }
+
             if (isUnconfirmed) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = Color(0xFFFFE0B2)),
@@ -370,6 +389,7 @@ private fun RunStatusCard(snapshot: RunSnapshot, actions: Phase4Actions) {
 private fun RunSettingsCard(
     dryRunEnabled: Boolean,
     maxRepeatCap: Int,
+    smsTimeoutSeconds: Int,
     running: Boolean,
     actions: Phase4Actions,
 ) {
@@ -414,6 +434,30 @@ private fun RunSettingsCard(
                 ) { Text("+") }
             }
         }
+        HorizontalDivider()
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("SMS confirmation wait: ${smsTimeoutSeconds}s", fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Wait time after PIN entry (${SettingsStore.MIN_SMS_TIMEOUT_SECONDS}–${SettingsStore.MAX_SMS_TIMEOUT_SECONDS}s).",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(
+                    onClick = { actions.setSmsTimeoutSeconds(smsTimeoutSeconds - 15) },
+                    enabled = !running && smsTimeoutSeconds > SettingsStore.MIN_SMS_TIMEOUT_SECONDS,
+                ) { Text("-15s") }
+                OutlinedButton(
+                    onClick = { actions.setSmsTimeoutSeconds(smsTimeoutSeconds + 15) },
+                    enabled = !running && smsTimeoutSeconds < SettingsStore.MAX_SMS_TIMEOUT_SECONDS,
+                ) { Text("+15s") }
+            }
+        }
     }
 }
 
@@ -443,9 +487,10 @@ private fun StatusRow(label: String, ok: Boolean?, okText: String = "yes", badTe
 private fun SetupSection(s: SetupStatus, connected: Boolean, actions: Phase4Actions) {
     SectionCard("2. Setup status") {
         StatusRow("Accessibility service enabled", s.accessibilityEnabled)
-        StatusRow("RK Buy USSD service (Phase 4) running", connected)
+        StatusRow("RK Buy USSD service running", connected)
         StatusRow("CALL_PHONE (dial codes)", s.callPhone)
         StatusRow("READ_PHONE_STATE (list SIMs)", s.readPhoneState)
+        StatusRow("RECEIVE_SMS (PIN confirmations)", s.receiveSms)
         StatusRow("POST_NOTIFICATIONS", s.postNotifications)
         StatusRow("Battery: unrestricted", s.batteryUnrestricted, badText = "optimized")
         Spacer(Modifier.height(4.dp))
@@ -462,7 +507,7 @@ private fun SetupSection(s: SetupStatus, connected: Boolean, actions: Phase4Acti
             Text("Open battery optimization settings")
         }
         Text(
-            "After updating the APK: verify 'RK Buy USSD service (Phase 4) running' says yes. If enabled=yes " +
+            "After updating the APK: verify 'RK Buy USSD service running' says yes. If enabled=yes " +
                 "but running=NO, toggle the service off and back on once in Accessibility settings.",
             style = MaterialTheme.typography.bodySmall,
         )
@@ -539,6 +584,7 @@ private fun NetworkFlowsSection(
     connected: Boolean,
     dryRunEnabled: Boolean,
     maxRepeatCap: Int,
+    smsTimeoutSeconds: Int,
     running: Boolean,
     discoveredOffersByFlow: Map<String, List<MenuOption>>,
     onRequestStart: (RunRequest, SimRef, String) -> Unit,
@@ -558,7 +604,7 @@ private fun NetworkFlowsSection(
         }
         if (!connected) {
             Text(
-                "Enable 'RK Buy USSD service (Phase 4)' in section 2 before running.",
+                "Enable 'RK Buy USSD service' in section 2 before running.",
                 color = Bad,
                 style = MaterialTheme.typography.bodySmall,
             )
@@ -575,6 +621,7 @@ private fun NetworkFlowsSection(
                 simDisplay = simDisplay,
                 dryRunEnabled = dryRunEnabled,
                 maxRepeatCap = maxRepeatCap,
+                smsTimeoutSeconds = smsTimeoutSeconds,
                 running = running,
                 discoveredOffers = discoveredOffers,
                 onRequestStart = onRequestStart,
@@ -594,6 +641,7 @@ private fun CatalogFlowCard(
     simDisplay: String,
     dryRunEnabled: Boolean,
     maxRepeatCap: Int,
+    smsTimeoutSeconds: Int,
     running: Boolean,
     discoveredOffers: List<MenuOption>,
     onRequestStart: (RunRequest, SimRef, String) -> Unit,
@@ -640,15 +688,13 @@ private fun CatalogFlowCard(
         repeatCount = effectiveRepeat,
         maxRepeatCap = maxRepeatCap,
         dryRun = dryRunEnabled,
+        smsConfirmationTimeoutSeconds = smsTimeoutSeconds,
     )
 
     val needsOfferDiscoveryFirst = !dryRunEnabled &&
         flow.bundles.isEmpty() &&
         flow.amountInput == null &&
         activeOfferLabel == null
-
-    val pinMethodBlockedInPhase4 = !dryRunEnabled &&
-        selectedPayment != RunEngine.PAYMENT_METHOD_AIRTIME
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
@@ -756,14 +802,6 @@ private fun CatalogFlowCard(
                 )
             }
         }
-        if (pinMethodBlockedInPhase4) {
-            Text(
-                PHASE5_PIN_FLOW_MESSAGE,
-                style = MaterialTheme.typography.bodySmall,
-                color = WarnAmber,
-                fontWeight = FontWeight.SemiBold,
-            )
-        }
 
         // Repeat count & total price preview for Real Purchase mode
         if (!dryRunEnabled) {
@@ -846,7 +884,7 @@ private fun CatalogFlowCard(
                     onClick = {
                         simRef?.let { onRequestStart(candidateRequest, it, simDisplay) }
                     },
-                    enabled = baseReady && !pinMethodBlockedInPhase4,
+                    enabled = baseReady,
                     colors = ButtonDefaults.buttonColors(containerColor = Bad, contentColor = Color.White),
                     modifier = Modifier.fillMaxWidth(),
                 ) {

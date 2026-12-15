@@ -32,6 +32,17 @@ class ResultClassifierTest {
             telecelPatterns,
         )
         assertTrue(mixedWithFailure is Classification.PinPrompt)
+
+        // Variants like mPIN / ePIN / PIN1 still trigger PinPrompt
+        assertTrue(ResultClassifier.classify("Enter mPIN:", telecelPatterns) is Classification.PinPrompt)
+        assertTrue(ResultClassifier.classify("Enter PIN1 to confirm", telecelPatterns) is Classification.PinPrompt)
+
+        // Words merely containing "pin" inside them ("shopping", "topping", "keeping") must NOT false-trigger PinPrompt!
+        val smsWithToppingAndShopping = ResultClassifier.classify(
+            "Thanks for topping up and shopping with us! You have successfully bought 4.02GB.",
+            telecelPatterns,
+        )
+        assertEquals(Classification.Success("successfully bought"), smsWithToppingAndShopping)
     }
 
     @Test

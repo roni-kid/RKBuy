@@ -1,27 +1,23 @@
 package com.rkbuy.engine
 
-import android.Manifest
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
-import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
-import com.rkbuy.R
+import com.rkbuy.confirm.IncomingSms
+import com.rkbuy.confirm.SmsBus
+import com.rkbuy.data.RunRepository
 import com.rkbuy.data.SimRef
 import com.rkbuy.flow.Catalog
 import com.rkbuy.flow.MenuOption
 import com.rkbuy.log.AppLog
-import com.rkbuy.ui.MainActivity
+import com.rkbuy.notify.NotificationHelper
 import com.rkbuy.ussd.DialMethod
 import com.rkbuy.ussd.Dialer
 import com.rkbuy.ussd.UssdAccessibilityService
@@ -43,22 +39,14 @@ import kotlinx.coroutines.launch
 /**
  * Foreground service (`foregroundServiceType="specialUse"`) that hosts the active [RunEngine] run.
  *
- * Responsibilities:
- * - Enforces one run at a time (Section 10).
- * - Keeps the run alive with an ongoing progress notification (`"1 of 2 confirmed"` / `"Dry run"`).
- * - Posts a completion or stopped notification when the run finishes (`POST_NOTIFICATIONS`).
- * - Exposes [snapshot] and [discoveredOffersByFlow] to the Compose UI, plus [stopRun] (`USER_STOPPED`).
+ * Uses [NotificationHelper] (4 dedicated channels: progress, PIN needed, stopped, complete) and
+ * persists every run and purchase attempt to Room via [RunRepository].
  */
 class RunService : Service() {
 
     companion object {
         const val SCREEN_OFF_DELAY_SECONDS = 15
-
-        private const val PROGRESS_CHANNEL_ID = "rkbuy_run_progress"
-        private const val RESULT_CHANNEL_ID = "rkbuy_run_result"
-        private const val PROGRESS_NOTIFICATION_ID = 704
-        private const val RESULT_NOTIFICATION_ID = 705
-        private const val MAX_WAKELOCK_PER_PURCHASE_MS = 120_000L
+        private const val MAX_WAKELOCK_PER_PURCHASE_MS = 180_000L
 
         private const val ACTION_EXECUTE = "com.rkbuy.action.EXECUTE_RUN"
         private const val ACTION_STOP = "com.rkbuy.action.STOP_RUN"
@@ -131,7 +119,7 @@ class RunService : Service() {
             }
             val appCtx = context.applicationContext
             if (!UssdAccessibilityService.connected.value || UssdAccessibilityService.instance == null) {
-                val msg = "Enable 'RK Buy USSD service (Phase 4)' in Accessibility settings first."
+                val msg = "Enable 'RK Buy USSD service' in Accessibility settings first."
                 AppLog.log("RUN BLOCKED: $msg")
                 _snapshot.value = RunSnapshot(
                     isRunning = false,
@@ -161,7 +149,7 @@ class RunService : Service() {
                 return false
             }
             if (Dialer.findSim(appCtx, sim) == null) {
-                val msg = "${request.network.displayName} SIM is not available. Re-map it in section 2."
+                val msg = "${request.network.displayName} SIM is not available. Re-map it in Settings."
                 AppLog.log("RUN BLOCKED: $msg")
                 _snapshot.value = RunSnapshot(
                     isRunning = false,
@@ -190,10 +178,13 @@ class RunService : Service() {
         }
 
         fun stopRun(context: Context, reason: String = "Stop tapped by owner") {
+            val appCtx = context.applicationContext
             val job = activeJob
             activeJob = null
             pendingJobConfig = null
             _isScreenOffRun.value = false
+            SmsBus.listeningForConfirmation = false
+            NotificationHelper.cancelPinNeeded(appCtx)
 
             if (job?.isActive == true) {
                 job.cancel(CancellationException(reason))
@@ -212,7 +203,7 @@ class RunService : Service() {
             }
             if (serviceActive) {
                 try {
-                    context.applicationContext.stopService(Intent(context.applicationContext, RunService::class.java))
+                    appCtx.stopService(Intent(appCtx, RunService::class.java))
                 } catch (_: Exception) {
                 }
             }
@@ -226,7 +217,7 @@ class RunService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         serviceActive = true
-        ensureChannels()
+        NotificationHelper.registerChannels(this)
         startInForeground(
             title = "RK Buy",
             text = currentForegroundText,
@@ -266,6 +257,8 @@ class RunService : Service() {
             (config.request.repeatCount.coerceAtLeast(1) + 1L) * MAX_WAKELOCK_PER_PURCHASE_MS
         acquireWakeLock(maxDurationMs)
 
+        val repository = RunRepository.from(applicationContext)
+
         activeJob = scope.launch {
             try {
                 if (config.delaySeconds > 0) {
@@ -304,14 +297,15 @@ class RunService : Service() {
                     sim = config.sim,
                     method = config.dialMethod,
                     reason = if (config.request.dryRun) {
-                        "Phase 4 dry run (${config.request.network.id}/${config.request.flow.id})"
+                        "Dry run (${config.request.network.id}/${config.request.flow.id})"
                     } else {
-                        "Phase 4 live purchase (${config.request.network.id}/${config.request.flow.id})"
+                        "Live purchase (${config.request.network.id}/${config.request.flow.id}, ${config.request.paymentMethod})"
                     },
                 )
 
                 val engine = RunEngine(
                     driver = driver,
+                    historyRecorder = repository,
                     onSnapshot = { snap ->
                         _snapshot.value = snap
                         if (snap.discoveredOffers.isNotEmpty() &&
@@ -350,6 +344,8 @@ class RunService : Service() {
                 _snapshot.value = errSnap
                 postTerminalNotification(errSnap)
             } finally {
+                SmsBus.listeningForConfirmation = false
+                NotificationHelper.cancelPinNeeded(applicationContext)
                 _isScreenOffRun.value = false
                 activeJob = null
                 finishService()
@@ -358,6 +354,14 @@ class RunService : Service() {
 
         return START_NOT_STICKY
     }
+
+    private fun stopPendingIntent(): PendingIntent =
+        PendingIntent.getService(
+            this,
+            1,
+            Intent(this, RunService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
 
     private fun acquireWakeLock(timeoutMs: Long) {
         try {
@@ -381,6 +385,7 @@ class RunService : Service() {
 
     override fun onDestroy() {
         serviceActive = false
+        SmsBus.listeningForConfirmation = false
         try { wakeLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) {}
         super.onDestroy()
     }
@@ -392,120 +397,44 @@ class RunService : Service() {
         } else {
             0
         }
+        val notification = NotificationHelper.buildProgressNotification(
+            context = this,
+            title = title,
+            body = text,
+            stopPendingIntent = stopPendingIntent(),
+        )
         ServiceCompat.startForeground(
             this,
-            PROGRESS_NOTIFICATION_ID,
-            buildProgressNotification(title, text),
+            NotificationHelper.NOTIFICATION_ID_PROGRESS,
+            notification,
             type,
         )
     }
 
     private fun updateProgressNotification(snap: RunSnapshot) {
-        val title = if (snap.dryRun) {
-            "Dry run · ${snap.flowTitle ?: "RK Buy"}"
-        } else {
-            "${snap.confirmedCount} of ${snap.targetCount} confirmed · ${snap.flowTitle ?: "RK Buy"}"
+        val title = when {
+            snap.phase == RunPhase.HALT_FOR_PIN ->
+                "PIN needed · ${snap.flowTitle ?: "RK Buy"}"
+            snap.dryRun ->
+                "Dry run · ${snap.flowTitle ?: "RK Buy"}"
+            else ->
+                "${snap.confirmedCount} of ${snap.targetCount} confirmed · ${snap.flowTitle ?: "RK Buy"}"
         }
         val body = "${snap.phase.plainLabel} — ${snap.statusMessage}"
         currentForegroundText = body
-        if (!canPostNotifications()) return
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        try {
-            nm.notify(PROGRESS_NOTIFICATION_ID, buildProgressNotification(title, body))
-        } catch (_: SecurityException) {
-        }
+        NotificationHelper.notifyProgress(
+            context = this,
+            title = title,
+            body = body,
+            stopPendingIntent = stopPendingIntent(),
+        )
     }
 
     private fun postTerminalNotification(snap: RunSnapshot) {
-        if (!canPostNotifications()) return
-        val title = when {
-            snap.phase == RunPhase.DONE && snap.dryRun ->
-                "Dry run complete · ${snap.flowTitle.orEmpty()}"
-            snap.phase == RunPhase.DONE ->
-                "Purchase complete: ${snap.confirmedCount} of ${snap.targetCount} confirmed"
-            snap.stopReason == StopReason.UNCONFIRMED ->
-                "Purchase UNCONFIRMED · Check SMS & balance"
-            else ->
-                "Run stopped (${snap.stopReason ?: snap.phase}) · ${snap.confirmedCount}/${snap.targetCount} confirmed"
-        }
-        val body = if (snap.stopReason == StopReason.UNCONFIRMED) {
-            UNCONFIRMED_WARNING_MESSAGE
-        } else {
-            snap.statusMessage
-        }
-        val open = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val notification = NotificationCompat.Builder(this, RESULT_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_rkbuy)
-            .setContentTitle(title)
-            .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-            .setAutoCancel(true)
-            .setContentIntent(open)
-            .build()
-
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        try {
-            nm.notify(RESULT_NOTIFICATION_ID, notification)
-        } catch (_: SecurityException) {
-        }
-    }
-
-    private fun buildProgressNotification(title: String, text: String): Notification {
-        val open = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val stop = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, RunService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        return NotificationCompat.Builder(this, PROGRESS_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_rkbuy)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setContentIntent(open)
-            .addAction(0, "Stop", stop)
-            .build()
-    }
-
-    private fun canPostNotifications(): Boolean =
-        Build.VERSION.SDK_INT < 33 ||
-            ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) == PackageManager.PERMISSION_GRANTED
-
-    private fun ensureChannels() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (nm.getNotificationChannel(PROGRESS_CHANNEL_ID) == null) {
-            nm.createNotificationChannel(
-                NotificationChannel(
-                    PROGRESS_CHANNEL_ID,
-                    "Run progress",
-                    NotificationManager.IMPORTANCE_LOW,
-                )
-            )
-        }
-        if (nm.getNotificationChannel(RESULT_CHANNEL_ID) == null) {
-            nm.createNotificationChannel(
-                NotificationChannel(
-                    RESULT_CHANNEL_ID,
-                    "Run outcomes",
-                    NotificationManager.IMPORTANCE_DEFAULT,
-                )
-            )
+        if (snap.phase == RunPhase.DONE) {
+            NotificationHelper.notifyRunComplete(this, snap)
+        } else if (snap.phase == RunPhase.STOPPED && snap.discoveredOffers.isEmpty()) {
+            NotificationHelper.notifyRunStopped(this, snap)
         }
     }
 
@@ -517,6 +446,19 @@ class RunService : Service() {
         private val reason: String,
     ) : UssdDriver {
         override val screens: Flow<UssdScreen> get() = UssdBus.screens
+        override val smsMessages: Flow<IncomingSms> get() = SmsBus.messages
+
+        override fun setSmsListening(listening: Boolean) {
+            SmsBus.listeningForConfirmation = listening
+        }
+
+        override fun onPinNeeded(flowTitle: String, purchaseIndex: Int, targetCount: Int) {
+            NotificationHelper.notifyPinNeeded(appContext, flowTitle, purchaseIndex, targetCount)
+        }
+
+        override fun onPinPromptCleared() {
+            NotificationHelper.cancelPinNeeded(appContext)
+        }
 
         override suspend fun dial(dialCode: String): Boolean {
             val simInfo = Dialer.findSim(appContext, sim)

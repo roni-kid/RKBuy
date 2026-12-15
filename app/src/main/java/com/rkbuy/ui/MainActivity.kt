@@ -28,6 +28,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.rkbuy.data.SettingsStore
 import com.rkbuy.data.SimRef
+import com.rkbuy.engine.RunEngine
 import com.rkbuy.engine.RunRequest
 import com.rkbuy.engine.RunService
 import com.rkbuy.flow.Catalog
@@ -94,6 +95,7 @@ class MainActivity : ComponentActivity() {
                 mappingFlow = settings.simMapping(networkIds),
                 dryRunEnabledFlow = settings.dryRunEnabled,
                 maxRepeatCapFlow = settings.maxRepeatCap,
+                smsTimeoutSecondsFlow = settings.smsConfirmationTimeoutSeconds,
                 accessibilityConnected = UssdAccessibilityService.connected,
                 runSnapshotFlow = RunService.snapshot,
                 discoveredOffersFlow = RunService.discoveredOffersByFlow,
@@ -121,6 +123,12 @@ class MainActivity : ComponentActivity() {
                         lifecycleScope.launch {
                             settings.setMaxRepeatCap(cap)
                             AppLog.log("Max repeat cap set to $cap")
+                        }
+                    },
+                    setSmsTimeoutSeconds = { sec ->
+                        lifecycleScope.launch {
+                            settings.setSmsConfirmationTimeoutSeconds(sec)
+                            AppLog.log("SMS confirmation timeout set to ${sec}s")
                         }
                     },
                     assignSim = { network, sim -> assignSim(network, sim) },
@@ -158,6 +166,7 @@ class MainActivity : ComponentActivity() {
         val wanted = buildList {
             add(Manifest.permission.READ_PHONE_STATE)
             add(Manifest.permission.CALL_PHONE)
+            add(Manifest.permission.RECEIVE_SMS)
             if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
         }
         val missing = wanted.filter { !granted(it) }
@@ -177,6 +186,7 @@ class MainActivity : ComponentActivity() {
             accessibilityEnabled = isAccessibilityServiceEnabled(),
             callPhone = granted(Manifest.permission.CALL_PHONE),
             readPhoneState = granted(Manifest.permission.READ_PHONE_STATE),
+            receiveSms = granted(Manifest.permission.RECEIVE_SMS),
             postNotifications = if (Build.VERSION.SDK_INT >= 33) granted(Manifest.permission.POST_NOTIFICATIONS) else null,
             batteryUnrestricted = pm.isIgnoringBatteryOptimizations(packageName),
         )
@@ -212,14 +222,25 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun ensurePrerequisites(network: NetworkCatalog, sim: SimRef): Boolean {
+    private fun ensurePrerequisites(request: RunRequest, sim: SimRef): Boolean {
+        val network = request.network
         if (!granted(Manifest.permission.CALL_PHONE)) {
             AppLog.log("CALL_PHONE not granted yet - asking")
             permissionLauncher.launch(arrayOf(Manifest.permission.CALL_PHONE))
             return false
         }
+        if (!request.dryRun &&
+            request.paymentMethod != RunEngine.PAYMENT_METHOD_AIRTIME &&
+            !granted(Manifest.permission.RECEIVE_SMS)
+        ) {
+            val msg = "Grant RECEIVE_SMS permission so RK Buy can read the carrier confirmation SMS."
+            AppLog.log("RUN BLOCKED: $msg")
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            permissionLauncher.launch(arrayOf(Manifest.permission.RECEIVE_SMS))
+            return false
+        }
         if (!UssdAccessibilityService.connected.value || UssdAccessibilityService.instance == null) {
-            val msg = "Enable 'RK Buy USSD service (Phase 4)' in Accessibility settings first."
+            val msg = "Enable 'RK Buy USSD service' in Accessibility settings first."
             AppLog.log("RUN BLOCKED: $msg")
             Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             return false
@@ -234,7 +255,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startRun(request: RunRequest, sim: SimRef, screenOffDelay: Boolean) {
-        if (!ensurePrerequisites(request.network, sim)) return
+        if (!ensurePrerequisites(request, sim)) return
         val range = request.flow.amountInput
         if (range != null && range.validate(request.amountInput) == null) {
             Toast.makeText(
@@ -264,24 +285,24 @@ class MainActivity : ComponentActivity() {
         val text = AppLog.fullText()
         val clip = if (text.length > 400_000) "(log truncated to last 400k chars)\n" + text.takeLast(400_000) else text
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("RK Buy Phase 4 log", clip))
+        cm.setPrimaryClip(ClipData.newPlainText("RK Buy log", clip))
         Toast.makeText(this, "Log copied", Toast.LENGTH_SHORT).show()
     }
 
     private fun shareLog() {
         try {
             val text = AppLog.fullText()
-            val out = File(AppLog.file.parentFile, "rkbuy-phase4-log.txt")
+            val out = File(AppLog.file.parentFile, "rkbuy-log-share.txt")
             out.writeText(text)
             val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", out)
             val send = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "RK Buy Phase 4 log")
-                clipData = ClipData.newRawUri("RK Buy Phase 4 log", uri)
+                putExtra(Intent.EXTRA_SUBJECT, "RK Buy log")
+                clipData = ClipData.newRawUri("RK Buy log", uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            startActivity(Intent.createChooser(send, "Share RK Buy Phase 4 log"))
+            startActivity(Intent.createChooser(send, "Share RK Buy log"))
         } catch (e: Exception) {
             AppLog.log("Share log failed: ${e.javaClass.simpleName}: ${e.message}")
             Toast.makeText(this, "Share failed - use Copy log instead", Toast.LENGTH_LONG).show()

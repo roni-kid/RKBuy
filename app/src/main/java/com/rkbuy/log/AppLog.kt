@@ -145,7 +145,7 @@ object AppLog {
     }
 
     fun deviceHeader(): String =
-        "RK Buy Phase 4 log | ${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) | build ${Build.DISPLAY}"
+        "RK Buy log | ${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) | build ${Build.DISPLAY}"
 
     fun clear() {
         synchronized(lock) { _entries.value = emptyList() }

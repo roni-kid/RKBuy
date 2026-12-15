@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">RK Buy</string>
-    <string name="accessibility_service_label">RK Buy USSD service (Phase 4)</string>
-    <string name="accessibility_service_description">RK Buy USSD service (Phase 4). Reads USSD dialogs from com.android.phone, navigates catalog menus during owner-confirmed purchases or dry runs, and dismisses USSD dialogs. Never reads input field contents and never types or logs a PIN.</string>
+    <string name="accessibility_service_label">RK Buy USSD service</string>
+    <string name="accessibility_service_description">RK Buy USSD service. Reads USSD dialogs from com.android.phone, navigates catalog menus during owner-confirmed purchases or dry runs, pauses on PIN prompts so you enter your PIN yourself, and dismisses USSD dialogs. Never reads input field contents and never types or logs a PIN.</string>
 </resources>

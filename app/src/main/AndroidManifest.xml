@@ -12,6 +12,8 @@
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <!-- Foreground-service notification (Android 13+) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Read carrier confirmation SMS for PIN-based flows (Telecel Cash / MTN MoMo) -->
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
     <!-- Short foreground service for the delayed (screen-off) dial test -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
@@ -60,6 +62,15 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Hosts owner-confirmed USSD bundle purchase loops and dry runs in the foreground so multi-step carrier USSD sessions complete reliably." />
         </service>
+
+        <receiver
+            android:name=".confirm.SmsConfirmationReceiver"
+            android:exported="true"
+            android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter>
+                <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+            </intent-filter>
+        </receiver>
 
         <provider
             android:name="androidx.core.content.FileProvider"
